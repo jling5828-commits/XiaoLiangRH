@@ -1,3 +1,17 @@
+html,
+body,
+#root {
+    --xlrh-ui-font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI", Arial, sans-serif;
+    font-family: var(--xlrh-ui-font-family);
+}
+
+button,
+input,
+textarea,
+select {
+    font-family: inherit;
+}
+
 .tabbar {
     display: flex;
     align-items: center;

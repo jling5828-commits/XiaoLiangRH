@@ -3,7 +3,7 @@
   "main": "index.html",
   "id": "XiaoLiangRH",
   "name": "小梁RH",
-  "version": "2.2.4",
+  "version": "2.2.8",
   "host": {
     "minVersion": "25.0.0",
     "app": "PS"

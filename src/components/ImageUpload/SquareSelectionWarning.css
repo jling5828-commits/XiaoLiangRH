@@ -25,3 +25,30 @@
 .xlrh-square-warning-actions {
     padding-top: 18px;
 }
+
+.xlrh-square-warning-btn {
+    flex: 1 1 0;
+    justify-content: center;
+    min-width: 0;
+    padding-right: 12px;
+    padding-left: 12px;
+    white-space: nowrap;
+}
+
+.xlrh-square-warning-btn--skip {
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.76);
+}
+
+.xlrh-square-warning-btn--continue {
+    background: linear-gradient(135deg, #5d73ff, #2df0cf);
+    color: #fff;
+    box-shadow: 0 6px 24px rgba(77, 88, 255, 0.44);
+}
+
+.xlrh-square-warning-btn--modify {
+    border: 1px solid rgba(95, 146, 255, 0.46);
+    background: rgba(77, 88, 255, 0.24);
+    color: rgba(255, 255, 255, 0.92);
+}

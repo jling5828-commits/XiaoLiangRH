@@ -8,8 +8,9 @@ export const BANANA_AJI_ENDPOINTS = Object.freeze([
 export const BANANA_AJI_MODELS = Object.freeze([
     "AJbanana3",
     "AJbanana2",
-    "gemini-2.5-flash-image",
+    "gpt-image-2",
 ]);
+const BANANA_AJI_MODEL_SET = new Set(BANANA_AJI_MODELS.map((item) => item.toLowerCase()));
 const BANANA_AJI_SIZE_SUFFIX_RE = /-(?:1k|2k|4k)$/i;
 
 export const BANANA_GRS_ENDPOINT = "https://grsai.com/";
@@ -183,12 +184,18 @@ export function toBananaAjiBaseModel(model) {
 function toBananaAjiRequestModel(model, size) {
     const baseModel = toBananaAjiBaseModel(model);
     const sizeKey = String(size || "").trim().toLowerCase();
-    if (!baseModel || /gemini/i.test(baseModel) || !/^(?:1k|2k|4k)$/.test(sizeKey)) return baseModel;
+    if (!baseModel || /^(?:gemini|gpt)/i.test(baseModel) || !/^(?:1k|2k|4k)$/.test(sizeKey)) return baseModel;
     return `${baseModel}-${sizeKey}`;
 }
 
 function uniqueModels(models) {
     return [...new Set(models.map((item) => String(item || "").trim()).filter(Boolean))];
+}
+
+export function normalizeBananaAjiModelOptions(models) {
+    const list = uniqueModels((Array.isArray(models) ? models : []).map(toBananaAjiBaseModel))
+        .filter((model) => BANANA_AJI_MODEL_SET.has(model.toLowerCase()) || /^gpt.*image/i.test(model));
+    return list.length ? list : [...BANANA_AJI_MODELS];
 }
 
 function endpointLabel(baseUrl) {
@@ -309,8 +316,7 @@ export async function fetchBananaModels(config) {
         methods: Array.isArray(item?.supportedGenerationMethods) ? item.supportedGenerationMethods : [],
     })).filter((item) => item.id);
     const image = all.filter((item) => /image|banana/i.test(item.id));
-    const list = uniqueModels((image.length ? image : all).map((item) => toBananaAjiBaseModel(item.id)));
-    return list.length ? list : [...BANANA_AJI_MODELS];
+    return normalizeBananaAjiModelOptions((image.length ? image : all).map((item) => item.id));
 }
 
 export async function fetchBananaBalance(config) {
@@ -376,6 +382,10 @@ async function uploadGrsImage(baseUrl, apiKey, image) {
     return `${String(tokenData.domain).replace(/\/$/, "")}/${tokenData.key}`;
 }
 
+function normalizeBananaImages(imageOrImages) {
+    return (Array.isArray(imageOrImages) ? imageOrImages : [imageOrImages]).filter((item) => item?.base64);
+}
+
 async function resolveGrsBaseUrl(baseUrl, apiKey, model) {
     return withGrsCandidate(baseUrl, apiKey, async (candidate) => {
         const response = await hostFetch(`${candidate}/client/common/getModelStatus?model=${encodeURIComponent(model || "")}`, {
@@ -390,11 +400,13 @@ async function resolveGrsBaseUrl(baseUrl, apiKey, model) {
     });
 }
 
-async function runAji(config, task, image) {
+async function runAji(config, task, imageOrImages) {
     const { baseUrl, apiKey } = requireConfig(config);
     const model = toBananaAjiRequestModel(task.model, task.size);
     const parts = [{ text: String(task.prompt || "").trim() || "generate an image" }];
-    if (image?.base64) parts.push({ inlineData: { mimeType: image.mimeType || "image/png", data: image.base64 } });
+    for (const image of normalizeBananaImages(imageOrImages)) {
+        parts.push({ inlineData: { mimeType: image.mimeType || "image/png", data: image.base64 } });
+    }
     let response;
     try {
         response = await hostFetch(`${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
@@ -458,10 +470,10 @@ async function pollGrsResult(baseUrl, apiKey, taskId, timeoutMs) {
     throw new Error(`GRS 任务轮询超时（${Math.round(timeoutMs / 1000)}秒）`);
 }
 
-async function runGrs(config, task, image) {
+async function runGrs(config, task, imageOrImages) {
     const { baseUrl, apiKey } = requireConfig(config);
     const grsBaseUrl = await resolveGrsBaseUrl(baseUrl, apiKey, task.model);
-    const urls = image?.base64 ? [await uploadGrsImage(grsBaseUrl, apiKey, image)] : [];
+    const urls = await Promise.all(normalizeBananaImages(imageOrImages).map((image) => uploadGrsImage(grsBaseUrl, apiKey, image)));
     let response;
     try {
         response = await hostFetch(`${grsBaseUrl}/v1/draw/nano-banana`, {

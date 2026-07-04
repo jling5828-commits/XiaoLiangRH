@@ -54,6 +54,10 @@ export function useSquareSelectionWarning(pushStatus) {
         finish(true);
     }, [finish]);
 
+    const continueOnce = useCallback(() => {
+        finish(true);
+    }, [finish]);
+
     const modifyNow = useCallback(async () => {
         const item = pending;
         setPending(null);
@@ -77,8 +81,9 @@ export function useSquareSelectionWarning(pushStatus) {
                     <div className="xlrh-square-warning-note">立即修改会清空这次捕获的图像，并清除当前不是 1:1 的选区。</div>
                 </div>
                 <div className="xl-popup-actions xlrh-square-warning-actions">
-                    <button type="button" className="xl-btn xl-btn-secondary" onClick={skipAndContinue}>不再提示</button>
-                    <button type="button" className="xl-btn xl-btn-primary" onClick={modifyNow}>立即修改</button>
+                    <button type="button" className="xl-btn xlrh-square-warning-btn xlrh-square-warning-btn--skip" onClick={skipAndContinue}>不再提示</button>
+                    <button type="button" className="xl-btn xlrh-square-warning-btn xlrh-square-warning-btn--continue" onClick={continueOnce}>继续沿用</button>
+                    <button type="button" className="xl-btn xlrh-square-warning-btn xlrh-square-warning-btn--modify" onClick={modifyNow}>立即修改</button>
                 </div>
             </div>
         </div>

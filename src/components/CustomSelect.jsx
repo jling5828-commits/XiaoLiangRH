@@ -29,6 +29,8 @@ function buildPortalGeometry(anchor, placement) {
     const base = {
         left: rect.left,
         width: rect.width,
+        anchorTop: rect.top,
+        anchorHeight: rect.height,
         maxHeight: DROPDOWN_MAX_HEIGHT,
     };
     if (placement === "down") {
@@ -56,6 +58,18 @@ function portalStyleFromGeometry(geometry, placement) {
     };
     if (placement === "down") return { ...style, top: geometry.top, bottom: "auto" };
     return { ...style, bottom: geometry.bottom, top: "auto" };
+}
+
+function portalControlStyleFromGeometry(geometry) {
+    if (!geometry) return undefined;
+    return {
+        position: "fixed",
+        left: geometry.left,
+        top: geometry.anchorTop,
+        width: geometry.width,
+        height: geometry.anchorHeight,
+        zIndex: 100030,
+    };
 }
 
 function skin(prefix) {
@@ -234,6 +248,7 @@ export function CustomSelect({
     const activeValue = compareValue ?? displayValue ?? value;
     const optionItems = Array.isArray(options) ? options : [];
     const dropdownStyle = useDropdownPortal ? portalStyleFromGeometry(portalGeometry, dropdownPlacement) : undefined;
+    const portalControlStyle = useDropdownPortal ? portalControlStyleFromGeometry(portalGeometry) : undefined;
 
     const dropdownList = (
         <div
@@ -312,9 +327,34 @@ export function CustomSelect({
                         {suffix}
                     </div>
                 ) : null}
-                <div className={composeClass(classes.caret, isVisible && classes.caretOpen)}>{"\u25be"}</div>
+                <div className={composeClass(classes.caret, isVisible && classes.caretOpen)} />
             </div>
             {useDropdownPortal ? null : dropdownList}
+            {useDropdownPortal && isVisible && portalGeometry && typeof document !== "undefined" && document.body
+                ? createPortal(
+                    <div
+                        className={composeClass(
+                            classes.root,
+                            isOpen && classes.rootOpen,
+                            isClosing && classes.rootClosing,
+                            isDropDown && classes.rootDown,
+                            classes.rootPortal,
+                            "xlrh-param-select-box--portal-control"
+                        )}
+                        style={portalControlStyle}
+                        aria-hidden="true"
+                    >
+                        <div className={classes.label}>{label}</div>
+                        <div className={classes.divider} />
+                        <div className={classes.content}>
+                            <div className={classes.value}>{displayValue || value}</div>
+                            {suffix ? <div className={classes.suffix}>{suffix}</div> : null}
+                            <div className={composeClass(classes.caret, isVisible && classes.caretOpen)} />
+                        </div>
+                    </div>,
+                    document.body
+                )
+                : null}
             {useDropdownPortal && isVisible && portalGeometry && typeof document !== "undefined" && document.body
                 ? createPortal(dropdownList, document.body)
                 : null}

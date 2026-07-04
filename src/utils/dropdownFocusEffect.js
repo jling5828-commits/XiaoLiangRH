@@ -7,8 +7,10 @@ const SELECTORS = [
     ".rh-work-app-dropdown.open",
     ".rh-work-app-dropdown.opening",
     ".rh-work-app-dropdown.closing",
+    ".forge-param-select-menu-portal",
     ".banana-param-dropdown.is-open",
     ".banana-param-menu--portal",
+    ".banana-prompt-preset-menu-portal",
     ".xlrh-product-menu.is-open",
     ".xlrh-product-menu-popover",
     ".reverse-dropdown.open",
@@ -22,7 +24,6 @@ const SELECTORS = [
     ".context-menu",
     ".channel-select-wrap.open",
     ".channel-select-dropdown",
-    ".comfy-workflow-select:focus-within",
     "select:focus",
 ];
 

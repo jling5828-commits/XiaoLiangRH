@@ -45,7 +45,7 @@ function encodeUserDataPath(path) {
 }
 
 function parseJsonBody(response, fallback = {}) {
-    const raw = String(response?.body || "");
+    const raw = String(response?.body || "").replace(/^\uFEFF/, "").replace(/^\u00EF\u00BB\u00BF/, "");
     if (!raw) return fallback;
     try {
         return JSON.parse(raw);
@@ -122,6 +122,23 @@ function isRetryableComfyUploadMessage(message) {
 
 function buildComfyQueueBody(prompt, clientId) {
     return { client_id: clientId, prompt };
+}
+
+function findMissingPromptLinks(prompt) {
+    const missing = [];
+    const nodes = prompt && typeof prompt === "object" ? prompt : {};
+    for (const [nodeId, node] of Object.entries(nodes)) {
+        const inputs = node?.inputs && typeof node.inputs === "object" ? node.inputs : {};
+        for (const [inputName, value] of Object.entries(inputs)) {
+            if (!Array.isArray(value) || value[0] == null) continue;
+            const targetId = String(value[0]);
+            if (!Object.prototype.hasOwnProperty.call(nodes, targetId)) {
+                missing.push(`${nodeId}.${inputName}->${targetId}`);
+                if (missing.length >= 5) return missing;
+            }
+        }
+    }
+    return missing;
 }
 
 async function comfyFetchJson(baseUrl, path, opts = {}) {
@@ -222,16 +239,31 @@ export async function fetchComfyWorkflowJson(baseUrl, path) {
     throw lastError || new Error("读取工作流失败");
 }
 
-export async function fetchComfyObjectInfo(baseUrl) {
+export async function fetchComfyObjectInfoForClasses(baseUrl, classTypes, baseInfo = null) {
+    const nextInfo = { ...(baseInfo && typeof baseInfo === "object" ? baseInfo : {}) };
+    const missing = Array.from(new Set(classTypes || []))
+        .map((item) => cleanText(item))
+        .filter((item) => item && !/^Reroute\b/i.test(item) && !nextInfo[item]);
+    if (missing.length === 0) return nextInfo;
+
     let lastError = null;
-    for (const endpoint of ["/api/object_info", "/object_info"]) {
-        try {
-            return await comfyFetchJson(baseUrl, endpoint, { timeoutMs: 15000 });
-        } catch (error) {
-            lastError = error;
+    for (const classType of missing) {
+        let loaded = false;
+        for (const root of ["/api/object_info/", "/object_info/"]) {
+            try {
+                const data = await comfyFetchJson(baseUrl, `${root}${encodeURIComponent(classType)}`, { timeoutMs: 8000 });
+                Object.assign(nextInfo, data || {});
+                loaded = !!nextInfo[classType];
+                if (loaded) break;
+            } catch (error) {
+                lastError = error;
+            }
+        }
+        if (!loaded) {
+            throw lastError || new Error(`读取 Comfy 节点失败：${classType}`);
         }
     }
-    throw lastError || new Error("读取 Comfy 云端节点失败");
+    return nextInfo;
 }
 
 export async function uploadComfyImage(baseUrl, uploadRecord, opts = {}) {
@@ -273,6 +305,8 @@ export async function uploadComfyImage(baseUrl, uploadRecord, opts = {}) {
 
 export async function queueComfyPrompt(baseUrl, prompt, clientId, workflow = null) {
     const id = clientId || `xlrh-${Date.now()}`;
+    const missingLinks = findMissingPromptLinks(prompt);
+    if (missingLinks.length) throw new Error(`Comfy 工作流存在悬空节点引用：${missingLinks.join("，")}`);
     const body = buildComfyQueueBody(prompt, id, workflow);
     let data;
     try {
@@ -503,6 +537,13 @@ function isComfyPromptQueued(queue, promptId) {
     return [queue.queue_running, queue.queue_pending, queue.running, queue.pending, queue].some((part) => hasComfyPromptId(part, promptId));
 }
 
+function comfyPromptQueueState(queue, promptId) {
+    if (!queue || typeof queue !== "object") return "";
+    if (hasComfyPromptId(queue.queue_running || queue.running, promptId)) return "running";
+    if (hasComfyPromptId(queue.queue_pending || queue.pending, promptId)) return "pending";
+    return hasComfyPromptId(queue, promptId) ? "queued" : "";
+}
+
 function markComfyProgress(opts, data) {
     if (opts.progressState) opts.progressState.lastProgressAt = Date.now();
     if (typeof opts.onProgress === "function") opts.onProgress(data || {});
@@ -682,8 +723,10 @@ async function waitForComfyHistoryImages(baseUrl, promptId, opts = {}) {
         if (!item) {
             try {
                 const queue = await getComfyQueue(baseUrl);
-                if (isComfyPromptQueued(queue, promptId)) {
+                const queueState = comfyPromptQueueState(queue, promptId);
+                if (queueState || isComfyPromptQueued(queue, promptId)) {
                     missingFromQueueCount = 0;
+                    if (typeof opts.onQueueStatus === "function") opts.onQueueStatus({ state: queueState || "queued", queue });
                 } else {
                     missingFromQueueCount += 1;
                     if (missingFromQueueCount >= 2) throw new Error("Comfy 任务已离开队列，但没有返回结果或错误");

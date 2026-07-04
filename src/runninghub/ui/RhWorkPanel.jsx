@@ -830,7 +830,7 @@ function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, onOpenSettings
                     }}
                 >
                     <div className="rh-work-app-control-value">{display}</div>
-                    <div className={`rh-work-app-control-caret ${isVisible ? "open" : ""}`}>▼</div>
+                    <div className={`rh-work-app-control-caret ${isVisible ? "open" : ""}`} />
                 </div>
             </div>
             {isVisible && typeof document !== "undefined" && document.body && ReactDOM.createPortal(

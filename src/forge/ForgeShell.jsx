@@ -55,6 +55,7 @@ const uxpFs = uxpStorage.localFileSystem;
 const uxpFormats = uxpStorage.formats;
 
 const FORGE_REPEAT_OPTIONS = [3, 6, 9];
+const FORGE_MAX_BATCH_SIZE = 16;
 const NONE_VALUE = "None";
 const FORGE_USER_PRESET_FOLDER = "forge_presets";
 const FORGE_USER_PRESET_PREFIX = "user_";
@@ -202,6 +203,15 @@ function isNone(value) {
 function normalizeRepeatCount(value) {
     const count = Number(value);
     return FORGE_REPEAT_OPTIONS.includes(count) ? count : 1;
+}
+
+function forgeBatchSizes(total) {
+    const count = Math.max(1, Math.floor(Number(total) || 1));
+    const sizes = [];
+    for (let left = count; left > 0; left -= FORGE_MAX_BATCH_SIZE) {
+        sizes.push(Math.min(FORGE_MAX_BATCH_SIZE, left));
+    }
+    return sizes;
 }
 
 function makeDefaultParams(preset) {
@@ -394,7 +404,7 @@ function sizeFromLongEdge(width, height, longEdge) {
     return { width: snap(w * scale), height: snap(h * scale) };
 }
 
-function buildForgePayload(params, imageBase64, upload) {
+function buildForgePayload(params, imageBase64, upload, batchSizeOverride) {
     const size = sizeFromLongEdge(upload?.uploadWidth, upload?.uploadHeight, params.resolution);
     const payload = {
         init_images: [imageBase64],
@@ -408,7 +418,7 @@ function buildForgePayload(params, imageBase64, upload) {
         scheduler: clean(params.scheduler) || undefined,
         cfg_scale: asNumber(params.cfg, 7, 1, 30),
         seed: asInt(params.seed, -1),
-        batch_size: asInt(params.batch, 1, 1, 16),
+        batch_size: asInt(batchSizeOverride ?? params.batch, 1, 1, FORGE_MAX_BATCH_SIZE),
         n_iter: 1,
         override_settings_restore_afterwards: true,
     };
@@ -487,6 +497,7 @@ function FieldSelect({ label, value, displayValue, options, onChange, disabled, 
             onDeleteItem={onDeleteItem}
             deleteItemLabel={deleteItemLabel}
             dropdownPlacement="down"
+            portalDropdownClassName="forge-param-select-menu-portal"
             useDropdownPortal
         />
     );
@@ -527,14 +538,11 @@ function ForgeTopBar({ isSettingsOpen, onToggleView, onRefresh }) {
                         <div className="xl-popup-icon rh-help-icon">?</div>
                         <div className="xl-popup-title">Forge UI 使用说明</div>
                         <div className="xl-popup-body rh-help-body">
-                            <p className="rh-help-intro">Forge UI 模式用于连接你已经启动的 Stable Diffusion WebUI Forge，在 Photoshop 内提交图生图并保存生成结果。</p>
-                            <div className="rh-help-section-title">基础流程</div>
+                            <p className="rh-help-intro">插件可在 Photoshop 内快捷调用 Forge UI 图生图。</p>
                             <ol className="rh-help-list">
-                                <li>先启动 Forge UI，并确认 WebUI API 可用。</li>
-                                <li>在插件 FG 页填写地址并点击连接，连接成功后会读取模型、采样器、LoRA、ControlNet 列表。</li>
-                                <li>选择预设后按需调整模型、重绘、尺寸、提示词、LoRA 或 ControlNet 参数。</li>
-                                <li>点击捕获图像获取当前 PS 图像，再点击开始运行提交 1 张；×3、×6、×9 会并发提交对应数量。</li>
-                                <li>开启自动回传时，完成后会自动贴回当前 PS 文档。</li>
+                                <li>启动 Forge UI，填写地址并点击连接。</li>
+                                <li>选择预设，调整模型、提示词和参数设置。</li>
+                                <li>点击捕获图像，点击开始运行等待回图。</li>
                             </ol>
                         </div>
                         <div className="xl-popup-actions rh-help-actions">
@@ -544,6 +552,37 @@ function ForgeTopBar({ isSettingsOpen, onToggleView, onRefresh }) {
                 </div>
             )}
         </>
+    );
+}
+
+function insertTextAtSelection(value, text, start, end) {
+    const source = String(value || "");
+    const cleanText = String(text || "").trim();
+    if (!cleanText) return source;
+    const from = Number.isFinite(start) ? Math.max(0, start) : source.length;
+    const to = Number.isFinite(end) ? Math.max(from, end) : from;
+    return `${source.slice(0, from)}${cleanText}${source.slice(to)}`;
+}
+
+function ForgeUrlInput({ value, onChange }) {
+    const handlePaste = useCallback((event) => {
+        const pasted = event.clipboardData?.getData("text") || event.clipboardData?.getData("text/plain");
+        if (!pasted) return;
+        event.preventDefault();
+        const input = event.currentTarget;
+        onChange(insertTextAtSelection(input.value, pasted, input.selectionStart, input.selectionEnd));
+    }, [onChange]);
+
+    return (
+        <input
+            className="comfy-url-input"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            onInput={(event) => onChange(event.currentTarget.value)}
+            onPaste={handlePaste}
+            placeholder="请输入 Forge UI 地址"
+            spellCheck={false}
+        />
     );
 }
 
@@ -558,7 +597,7 @@ function ForgeHome({ state, actions }) {
         <div className="rh-work comfy-work forge-work">
             <div className="rh-work-toolbar comfy-toolbar forge-toolbar">
                 <FieldSelect label="预设" value={state.selectedPresetId} displayValue={state.selectedPresetName} options={state.presetOptions} onChange={actions.selectPreset} getItemLabel={actions.getPresetName} getItemTitle={actions.getPresetName} />
-                <input className="comfy-url-input" value={state.baseUrl} onChange={(e) => actions.setBaseUrl(e.target.value)} placeholder="请输入 Forge UI 地址" />
+                <ForgeUrlInput value={state.baseUrl} onChange={actions.setBaseUrl} />
                 <button type="button" className="rh-work-btn-primary comfy-connect-btn" onClick={actions.connect} disabled={state.connecting}>
                     {state.connecting ? "连接中" : "连接"}
                 </button>
@@ -845,15 +884,6 @@ export function ForgeShell({
     const taskRunsForQueue = Array.isArray(sharedTaskRuns) ? sharedTaskRuns : runs;
 
     useEffect(() => {
-        try {
-            const url = new URL(String(baseUrl || "").trim());
-            if (url.hostname === ["127", "0", "0", "1"].join(".") && url.port === "7860") setBaseUrl("");
-        } catch {
-            // Ignore non-URL input while the user is typing.
-        }
-    }, [baseUrl, setBaseUrl]);
-
-    useEffect(() => {
         setParams((prev) => ({ ...makeDefaultParams(selectedPreset), ...(prev && typeof prev === "object" ? prev : {}), batch: 1 }));
     }, []);
 
@@ -1118,6 +1148,10 @@ export function ForgeShell({
     const run = useCallback(async (repeatCount = 1) => {
         if (submittingRef.current) return;
         const repeats = normalizeRepeatCount(repeatCount);
+        const baseBatchSize = asInt(params.batch, 1, 1, FORGE_MAX_BATCH_SIZE);
+        const targetImageTotal = repeats * baseBatchSize;
+        const requestBatchSizes = forgeBatchSizes(targetImageTotal);
+        const requestCount = requestBatchSizes.length;
         const url = normalizeForgeBaseUrl(baseUrl);
         if (!connected || !url) return pushStatus("请先连接 Forge UI", 4000);
         submittingRef.current = true;
@@ -1135,7 +1169,7 @@ export function ForgeShell({
         if (abortController) runAbortRefs.current[runId] = abortController;
         runCancelRefs.current[runId] = false;
         const initialUpload = pendingUpload;
-        setRuns((prev) => [...prev, { id: runId, status: "running", progress: 0, stageText: "准备中", startTime, elapsedSec: 0, presetName: selectedPresetName, pendingUploads: initialUpload ? { main: initialUpload } : {}, batchTotal: repeats, batchImageTotal: repeats * asInt(params.batch, 1, 1, 16), batchDone: 0 }]);
+        setRuns((prev) => [...prev, { id: runId, status: "running", progress: 0, stageText: "准备中", startTime, elapsedSec: 0, presetName: selectedPresetName, pendingUploads: initialUpload ? { main: initialUpload } : {}, batchTotal: requestCount, batchImageTotal: targetImageTotal, batchDone: 0 }]);
         const isCancelled = () => runCancelRefs.current[runId] === true || abortController?.signal?.aborted;
         const throwIfCancelled = () => {
             if (isCancelled()) throw new Error("已取消");
@@ -1143,7 +1177,7 @@ export function ForgeShell({
         const savedAll = [];
         const pendingPlaceFileNames = [];
         const groupedAutoPlaceFileNames = [];
-        let batchImageTotal = repeats * asInt(params.batch, 1, 1, 16);
+        let batchImageTotal = targetImageTotal;
         let hadPlaceFailure = false;
         let uploadForRun = initialUpload;
         try {
@@ -1161,7 +1195,6 @@ export function ForgeShell({
             updateRun(runId, { stageText: "准备图片", progress: 20 });
             const imageBase64 = await uploadRecordToBase64(uploadForRun);
             if (!imageBase64) throw new Error("图像编码失败");
-            const payload = buildForgePayload(params, imageBase64, uploadForRun);
             const token = getEffectiveResultFolderToken(RESULT_WORKBENCH_FORGE);
             let folder = token ? await uxpFs.getEntryForPersistentToken(token) : null;
             let placeToken = token;
@@ -1170,33 +1203,47 @@ export function ForgeShell({
                 placeToken = folder?.token ?? null;
             }
             if (!folder || !placeToken) throw new Error("无法访问回图缓存");
-            updateRun(runId, { stageText: repeats > 1 ? `并发提交 ${repeats} 个任务` : "提交 Forge", progress: 30 });
+            updateRun(runId, { stageText: repeats > 1 ? `并发提交 ${targetImageTotal} 张` : "提交 Forge", progress: 30 });
             const progressTimer = setInterval(() => {
                 getForgeProgress(url).then((progress) => {
                     const pct = Math.max(35, Math.min(88, 35 + Math.round(Number(progress?.progress || 0) * 45)));
                     updateRun(runId, { progress: pct, stageText: repeats > 1 ? "Forge 执行中" : "生成中" });
                 }).catch(() => {});
             }, 2000);
-            const requests = Array.from({ length: repeats }, (_, index) => runForgeImg2Img(url, payload, abortController?.signal).then(
-                (result) => ({ index, result }),
-                (error) => ({ index, error })
-            ));
             releaseSubmitLock();
-            const results = await Promise.all(requests);
-            clearInterval(progressTimer);
+            const results = [];
+            try {
+                for (let index = 0; index < requestBatchSizes.length; index += 1) {
+                    throwIfCancelled();
+                    const expected = requestBatchSizes[index];
+                    try {
+                        let urls = resultUrlsFromForge(await runForgeImg2Img(url, buildForgePayload(params, imageBase64, uploadForRun, expected), abortController?.signal));
+                        for (let missing = urls.length; missing < expected; missing += 1) {
+                            throwIfCancelled();
+                            const extra = await runForgeImg2Img(url, buildForgePayload(params, imageBase64, uploadForRun, 1), abortController?.signal);
+                            urls = urls.concat(resultUrlsFromForge(extra));
+                        }
+                        results.push({ index, urls, expected });
+                    } catch (error) {
+                        results.push({ index, error, expected });
+                    }
+                }
+            } finally {
+                clearInterval(progressTimer);
+            }
             let completed = 0;
             const itemFailures = [];
             for (const item of results) {
                 throwIfCancelled();
                 if (item.error) {
                     itemFailures.push({ index: item.index, message: item.error?.message || String(item.error) });
-                    updateRun(runId, { stageText: repeats > 1 ? `子任务失败 ${itemFailures.length}/${repeats}` : itemFailures[0].message });
+                    updateRun(runId, { stageText: repeats > 1 ? `子任务失败 ${itemFailures.length}/${requestCount}` : itemFailures[0].message });
                     continue;
                 }
                 completed += 1;
-                const urls = resultUrlsFromForge(item.result);
-                if (urls.length > 0) batchImageTotal = Math.max(batchImageTotal, urls.length * repeats);
-                updateRun(runId, { batchImageTotal, stageText: repeats > 1 ? `保存回图 ${completed}/${repeats}` : "保存回图", progress: Math.min(94, 70 + Math.round(completed * 20 / repeats)) });
+                const urls = item.urls || [];
+                if (urls.length < item.expected) itemFailures.push({ index: item.index, message: `Forge 返回图片不足 ${urls.length}/${item.expected}` });
+                updateRun(runId, { batchImageTotal, stageText: repeats > 1 ? `保存回图 ${completed}/${requestCount}` : "保存回图", progress: Math.min(94, 70 + Math.round(completed * 20 / requestCount)) });
                 const savedFileNames = [];
                 for (let i = 0; i < urls.length; i += 1) {
                     const saved = await saveImageWithBounds(folder, urls[i], savedAll.length + i + 1, {

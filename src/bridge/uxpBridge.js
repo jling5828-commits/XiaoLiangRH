@@ -308,11 +308,23 @@ function bytesToBase64(bytes) {
 }
 
 async function fetchDirect(url, opts = {}) {
-    const response = await fetch(url, {
-        method: opts.method || "GET",
-        headers: opts.headers || {},
-        body: opts.body,
-    });
+    const timeoutRaw = Number(opts.timeoutMs);
+    const controller = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), Math.max(1000, timeoutRaw)) : null;
+    let response;
+    try {
+        response = await fetch(url, {
+            method: opts.method || "GET",
+            headers: opts.headers || {},
+            body: opts.body,
+            ...(controller ? { signal: controller.signal } : {}),
+        });
+    } catch (error) {
+        if (error?.name === "AbortError") throw new Error("请求超时");
+        throw error;
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+    }
 
     if (opts.returnBinary) {
         const bytes = new Uint8Array(await response.arrayBuffer());

@@ -51,7 +51,7 @@ import {
     ensureComfyReady,
     fetchComfyWorkflowJson,
     fetchComfyWorkflowList,
-    fetchComfyObjectInfo,
+    fetchComfyObjectInfoForClasses,
     normalizeComfyBaseUrl,
     queueComfyPrompt,
     testComfyConnection,
@@ -62,6 +62,7 @@ import {
     analyzeComfyPrompt,
     buildComfyPromptForRun,
     comfyRowKey,
+    extractComfyWorkflowClassTypes,
     firstComfyImageMissing,
     initialComfyFieldValues,
     parseComfyWorkflowJson,
@@ -358,6 +359,11 @@ function comfyPromptImageInputDebug(prompt) {
     return rows;
 }
 
+function isComfyWorkflowParseRetryable(error) {
+    const message = String(error?.message || error || "");
+    return /普通画布 workflow JSON|不是 Comfy 可提交格式|先读取 Comfy/.test(message);
+}
+
 const COMFY_UPLOAD_KEY_DELIMITER = "@@xlrh@@";
 
 function comfyUploadStorageKey(workflowId, rowKey) {
@@ -530,19 +536,15 @@ function ComfyTopBar({ isSettingsOpen, onToggleView, onRefresh }) {
                         <div className="xl-popup-icon rh-help-icon">?</div>
                         <div className="xl-popup-title">Comfy UI 使用说明</div>
                         <div className="xl-popup-body rh-help-body">
-                            <p className="rh-help-intro">Comfy UI 模式用于连接你已经启动的 Comfy UI 服务，在 Photoshop 内提交工作流并保存生成结果。</p>
-                            <div className="rh-help-section-title">基础流程</div>
+                            <p className="rh-help-intro">插件可在 Photoshop 内快捷调用 Comfy UI 工作流。</p>
+                            <p className="rh-help-intro">
+                                <span>推荐实例：</span>
+                                <button type="button" className="rh-help-link" onClick={handleOpenXiangongyunUrl}>{XIANGONGYUN_COMFY_IMAGE_URL}</button>
+                            </p>
                             <ol className="rh-help-list">
-                                <li>
-                                    <span>Comfy UI 云端推荐仙宫云的实例 </span>
-                                    <button type="button" className="rh-help-link" onClick={handleOpenXiangongyunUrl}>{XIANGONGYUN_COMFY_IMAGE_URL}</button>
-                                    <span>等待实例创建完成点击控制台【ComfyUI】 蓝色按钮进入界面；如进入的是仙宫云 OS，请在 OS 里的 ComfyUI 窗口点击“新窗口/外部打开”，复制新窗口的 container.x-gpu.com 地址到插件。</span>
-                                </li>
-                                <li>连接成功后插件会读取云端节点，并显示服务器工作流列表。</li>
-                                <li>在捕获图像中点击图1获取当前 PS 图像；图2及更多图片按需单独捕获。</li>
-                                <li>在参数设置中按需修改提示词、尺寸、seed、steps、cfg 等参数。</li>
-                                <li>点击开始运行，插件会上传图片、提交工作流、等待结果并保存到回图缓存。</li>
-                                <li>开启自动回传时，完成后会自动贴回当前 PS 文档。</li>
+                                <li>云端注册仙宫云账号，点击部署，选择 GPU，确认部署，等待部署成功点击蓝色 Comfy UI 按钮，复制链接。本地部署复制本地连接即可。</li>
+                                <li>选择需要调用的工作流。</li>
+                                <li>点击捕获图像，调整参数设置，点击开始运行等待回图。</li>
                             </ol>
                         </div>
                         <div className="xl-popup-actions rh-help-actions">
@@ -556,16 +558,60 @@ function ComfyTopBar({ isSettingsOpen, onToggleView, onRefresh }) {
 }
 
 function ComfyWorkflowSelect({ workflows, value, onChange, disabled }) {
+    const workflowIds = useMemo(() => workflows.map((item) => item.id), [workflows]);
+    const workflowLabels = useMemo(() => {
+        const labels = new Map();
+        workflows.forEach((item) => labels.set(item.id, workflowOptionLabel(item)));
+        return labels;
+    }, [workflows]);
+
     return (
         <div className={`comfy-workflow-select ${disabled ? "is-disabled" : ""}`}>
-            <select className="comfy-select-input" value={value || ""} onChange={(e) => onChange(e.target.value)} disabled={disabled}>
-                <option value="">选择工作流</option>
-                {workflows.map((item) => (
-                    <option key={item.id} value={item.id}>{workflowOptionLabel(item)}</option>
-                ))}
-            </select>
-            <span className="comfy-select-caret">▼</span>
+            <CustomSelect
+                label=""
+                value={value || ""}
+                compareValue={value || ""}
+                displayValue={value ? workflowLabels.get(value) || value : "选择工作流"}
+                options={workflowIds}
+                onChange={onChange}
+                disabled={disabled}
+                getItemLabel={(id) => workflowLabels.get(id) || id}
+                getItemTitle={(id) => workflowLabels.get(id) || id}
+                dropdownPlacement="down"
+                useDropdownPortal
+            />
         </div>
+    );
+}
+
+function insertTextAtSelection(value, text, start, end) {
+    const source = String(value || "");
+    const cleanText = String(text || "").trim();
+    if (!cleanText) return source;
+    const from = Number.isFinite(start) ? Math.max(0, start) : source.length;
+    const to = Number.isFinite(end) ? Math.max(from, end) : from;
+    return `${source.slice(0, from)}${cleanText}${source.slice(to)}`;
+}
+
+function ComfyUrlInput({ value, onChange }) {
+    const handlePaste = useCallback((event) => {
+        const pasted = event.clipboardData?.getData("text") || event.clipboardData?.getData("text/plain");
+        if (!pasted) return;
+        event.preventDefault();
+        const input = event.currentTarget;
+        onChange(insertTextAtSelection(input.value, pasted, input.selectionStart, input.selectionEnd));
+    }, [onChange]);
+
+    return (
+        <input
+            className="comfy-url-input"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            onInput={(event) => onChange(event.currentTarget.value)}
+            onPaste={handlePaste}
+            placeholder="请输入 Comfy UI 地址"
+            spellCheck={false}
+        />
     );
 }
 
@@ -648,12 +694,7 @@ function ComfyHome({ state, actions }) {
         <div className="rh-work comfy-work">
             <div className="rh-work-toolbar comfy-toolbar">
                 <ComfyWorkflowSelect workflows={state.workflowList} value={state.selectedWorkflowId} onChange={actions.selectWorkflow} disabled={!connected} />
-                <input
-                    className="comfy-url-input"
-                    value={state.comfyBaseUrl}
-                    onChange={(e) => actions.setComfyBaseUrl(e.target.value)}
-                    placeholder="请输入 Comfy UI 地址"
-                />
+                <ComfyUrlInput value={state.comfyBaseUrl} onChange={actions.setComfyBaseUrl} />
                 <button type="button" className="rh-work-btn-primary comfy-connect-btn" onClick={actions.connect} disabled={state.connecting}>
                     {state.connecting ? "链接中" : "链接"}
                 </button>
@@ -941,10 +982,12 @@ export function ComfyShell({
     const pendingUploadsRef = useRef(pendingUploads || {});
     const runAbortRefs = useRef({});
     const runCancelRefs = useRef({});
+    const runReleaseRefs = useRef({});
     const autoPlaceQueueRef = useRef(Promise.resolve());
     const workflowLoadSeqRef = useRef(0);
     const selectedWorkflowIdRef = useRef(selectedWorkflowId || "");
     const loadingWorkflowIdRef = useRef("");
+    const objectInfoRef = useRef(objectInfo);
 
     const workflowList = useMemo(() => serverWorkflows, [serverWorkflows]);
     const imageRows = useMemo(() => workflowDetail?.imageRows || [], [workflowDetail]);
@@ -956,15 +999,6 @@ export function ComfyShell({
     );
     const hasRunningRuns = useMemo(() => runs.some((run) => run.status === "running"), [runs]);
     const taskRunsForQueue = Array.isArray(sharedTaskRuns) ? sharedTaskRuns : runs;
-
-    useEffect(() => {
-        try {
-            const url = new URL(String(comfyBaseUrl || "").trim());
-            if (url.hostname === ["127", "0", "0", "1"].join(".") && url.port === "8188") setComfyBaseUrl("");
-        } catch {
-            // Ignore non-URL input while the user is typing.
-        }
-    }, [comfyBaseUrl, setComfyBaseUrl]);
 
     const updateRun = useCallback((runId, patch) => {
         setRuns((prev) => prev.map((run) => (run.id === runId ? { ...run, ...patch } : run)));
@@ -997,11 +1031,26 @@ export function ComfyShell({
         selectedWorkflowIdRef.current = selectedWorkflowId || "";
     }, [selectedWorkflowId]);
 
+    useEffect(() => {
+        objectInfoRef.current = objectInfo;
+    }, [objectInfo]);
+
     const buildWorkflowDetail = useCallback((raw, item, values, objectInfoOverride = objectInfo) => {
         const parsed = parseComfyWorkflowJson(raw, item?.name, objectInfoOverride, values || {});
         const analyzed = analyzeComfyPrompt(parsed.prompt, objectInfoOverride, parsed.selectorRows);
         return { id: item?.id || "", name: parsed.name || item?.name, prompt: parsed.prompt, raw: parsed.raw, ...analyzed };
     }, [objectInfo]);
+
+    const ensureWorkflowObjectInfo = useCallback(async (raw, currentInfo) => {
+        const classTypes = extractComfyWorkflowClassTypes(raw);
+        const missing = classTypes.filter((classType) => classType && !currentInfo?.[classType]);
+        if (missing.length === 0) return currentInfo;
+        setWorkflowMessage("正在读取 Comfy 节点...");
+        const nextInfo = await fetchComfyObjectInfoForClasses(comfyBaseUrl, classTypes, currentInfo);
+        objectInfoRef.current = nextInfo || null;
+        setObjectInfo(objectInfoRef.current);
+        return objectInfoRef.current;
+    }, [comfyBaseUrl, setObjectInfo]);
 
     const loadWorkflowByItem = useCallback(async (item) => {
         const loadSeq = ++workflowLoadSeqRef.current;
@@ -1019,8 +1068,24 @@ export function ComfyShell({
             setWorkflowMessage("正在读取工作流...");
             const raw = await fetchComfyWorkflowJson(comfyBaseUrl, item.path);
             if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== itemId) return;
+            let detail;
+            try {
+                const nextObjectInfo = await ensureWorkflowObjectInfo(raw, objectInfoRef.current || objectInfo);
+                if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== itemId) return;
+                detail = buildWorkflowDetail(raw, item, fieldValues, nextObjectInfo);
+            } catch (error) {
+                if (!isComfyWorkflowParseRetryable(error)) throw error;
+                setWorkflowMessage("正在读取 Comfy 节点...");
+                const classTypes = extractComfyWorkflowClassTypes(raw);
+                const freshObjectInfo = classTypes.length
+                    ? await fetchComfyObjectInfoForClasses(comfyBaseUrl, classTypes, null)
+                    : null;
+                if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== itemId) return;
+                objectInfoRef.current = freshObjectInfo || null;
+                setObjectInfo(objectInfoRef.current);
+                detail = buildWorkflowDetail(raw, item, fieldValues, objectInfoRef.current);
+            }
             loadingWorkflowIdRef.current = "";
-            const detail = buildWorkflowDetail(raw, item, fieldValues);
             setWorkflowDetail(detail);
             setFieldValues(initialComfyFieldValues(detail.paramRows));
             setWorkflowMessage(`已加载：${detail.name}`);
@@ -1033,7 +1098,7 @@ export function ComfyShell({
             setWorkflowMessage(msg);
             pushStatus(`读取工作流失败：${msg}`, 6000);
         }
-    }, [buildWorkflowDetail, comfyBaseUrl, fieldValues, pushStatus, setFieldValues]);
+    }, [buildWorkflowDetail, comfyBaseUrl, ensureWorkflowObjectInfo, fieldValues, objectInfo, pushStatus, setFieldValues]);
 
     const refreshCloudData = useCallback(async (baseUrlOverride) => {
         const targetBaseUrl = baseUrlOverride || comfyBaseUrl;
@@ -1041,18 +1106,8 @@ export function ComfyShell({
             setWorkflowMessage("请先填写 Comfy UI 地址");
             return null;
         }
-        let nodeCount = 0;
-        let nextObjectInfo = null;
-        try {
-            const info = await fetchComfyObjectInfo(targetBaseUrl);
-            nextObjectInfo = info || null;
-            setObjectInfo(nextObjectInfo);
-            nodeCount = Object.keys(nextObjectInfo || {}).length;
-            pushStatus(`已读取 Comfy 云端节点：${nodeCount} 个`, 3000);
-        } catch (error) {
-            setObjectInfo(null);
-            pushStatus(`读取 Comfy 云端节点失败：${error?.message || error}`, 6000);
-        }
+        let nodeCount = Object.keys(objectInfoRef.current || {}).length;
+        let nextObjectInfo = objectInfoRef.current || null;
         try {
             const res = await fetchComfyWorkflowList(targetBaseUrl);
             const workflows = res.workflows || [];
@@ -1078,7 +1133,8 @@ export function ComfyShell({
         try {
             setWorkflowMessage("正在刷新工作流默认参数...");
             const raw = await fetchComfyWorkflowJson(baseUrl, item.path);
-            const detail = buildWorkflowDetail(raw, item, {}, cloud?.objectInfo ?? objectInfo);
+            const nextObjectInfo = await ensureWorkflowObjectInfo(raw, cloud?.objectInfo ?? objectInfoRef.current ?? objectInfo);
+            const detail = buildWorkflowDetail(raw, item, {}, nextObjectInfo);
             setWorkflowDetail(detail);
             setFieldValues(initialComfyFieldValues(detail.paramRows));
             setWorkflowMessage(`已刷新默认参数：${detail.name}`);
@@ -1088,7 +1144,7 @@ export function ComfyShell({
             setWorkflowMessage(msg);
             pushStatus(`刷新默认参数失败：${msg}`, 6000);
         }
-    }, [buildWorkflowDetail, comfyBaseUrl, objectInfo, pushStatus, refreshCloudData, selectedWorkflowId, setFieldValues, workflowDetail, workflowList]);
+    }, [buildWorkflowDetail, comfyBaseUrl, ensureWorkflowObjectInfo, objectInfo, pushStatus, refreshCloudData, selectedWorkflowId, setFieldValues, workflowDetail, workflowList]);
 
     const connect = useCallback(async () => {
         setConnecting(true);
@@ -1251,6 +1307,7 @@ export function ComfyShell({
         const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
         if (abortController) runAbortRefs.current[runId] = abortController;
         runCancelRefs.current[runId] = false;
+        runReleaseRefs.current[runId] = releaseSubmitLock;
         let initialUploads = {};
         try {
             initialUploads = await freezeComfyUploadsForRun(runPendingUploads);
@@ -1258,6 +1315,7 @@ export function ComfyShell({
             releaseSubmitLock();
             delete runAbortRefs.current[runId];
             delete runCancelRefs.current[runId];
+            delete runReleaseRefs.current[runId];
             return pushStatus(`捕获图冻结失败：${error?.message || error}`, 6000);
         }
         const uploadsForRun = initialUploads;
@@ -1267,6 +1325,7 @@ export function ComfyShell({
             releaseSubmitLock();
             delete runAbortRefs.current[runId];
             delete runCancelRefs.current[runId];
+            delete runReleaseRefs.current[runId];
             return pushStatus(error?.message || String(error), 6000);
         }
         const initialUploadEstimate = buildComfyUploadEstimate(runImageRows, uploadsForRun);
@@ -1451,6 +1510,13 @@ export function ComfyShell({
                             reportedComfyProgress = true;
                             updateRun(runId, { stageText: repeats > 1 ? `云端执行中 ${completedRuns}/${repeats}` : "执行中", progress: Math.min(88, 55 + Math.round(completedRuns * 24 / repeats)) });
                         },
+                        onQueueStatus: ({ state }) => {
+                            const label = state === "pending" ? "Comfy 排队中" : "Comfy 执行中";
+                            const text = repeats > 1
+                                ? `${label} ${completedRuns}/${repeats} · ${elapsedSeconds(startTime)}s`
+                                : `${label} · ${elapsedSeconds(startTime)}s`;
+                            updateRun(runId, { stageText: text, progress: Math.min(88, 55 + Math.round(completedRuns * 24 / repeats)) });
+                        },
                         pollMs: 1500,
                         signal: abortController?.signal,
                     });
@@ -1512,6 +1578,7 @@ export function ComfyShell({
         } finally {
             delete runAbortRefs.current[runId];
             delete runCancelRefs.current[runId];
+            delete runReleaseRefs.current[runId];
             releaseSubmitLock();
         }
     }, [buildWorkflowDetail, comfyBaseUrl, comfyConnected, selectedWorkflowId, workflowDetail, imageRows, workflowUploadId, pushStatus, updateRun, sharedSettings.successSoundFile, sharedSettings.failSoundFile, paramRows, fieldValues, objectInfo, enqueueAutoPlace]);
@@ -1520,13 +1587,16 @@ export function ComfyShell({
         const runItem = runs.find((run) => run.id === id);
         if (runItem?.status === "running") runCancelRefs.current[id] = true;
         runAbortRefs.current[id]?.abort?.();
+        runReleaseRefs.current[id]?.();
         delete runAbortRefs.current[id];
+        delete runReleaseRefs.current[id];
         if (runItem?.status === "running") {
             const ids = Array.from(new Set([...(Array.isArray(runItem.taskIds) ? runItem.taskIds : []), runItem.taskId].filter(Boolean)));
             ids.forEach((taskId) => cancelComfyPrompt(comfyBaseUrl, taskId).catch(() => {}));
+            pushStatus("Comfy 取消请求已发送", 3000);
         }
         setRuns((prev) => prev.filter((run) => run.id !== id));
-    }, [comfyBaseUrl, runs]);
+    }, [comfyBaseUrl, pushStatus, runs]);
 
     const retryPlace = useCallback(async (id) => {
         const runItem = runs.find((run) => run.id === id);

@@ -43,7 +43,7 @@ body.xlrh-dropdown-focus-active .rh-shell-container::after {
     opacity: 1;
 }
 
-body.xlrh-dropdown-focus-active .rh-shell-container :is(select:focus, .comfy-workflow-select:focus-within) {
+body.xlrh-dropdown-focus-active .rh-shell-container select:focus {
     position: relative;
     z-index: 100020;
 }
@@ -68,7 +68,35 @@ body.xlrh-dropdown-focus-active .rh-shell-container :is(select:focus, .comfy-wor
 
 .rh-shell-container > *:not(.rh-custom-bg-layer) {
     position: relative;
-    z-index: 1;
+}
+
+body.xlrh-dropdown-focus-active :is(
+    .xlrh-param-select-box--open,
+    .xlrh-param-select-box--closing,
+    .xlrh-param-select-menu--open,
+    .xlrh-param-select-menu--closing,
+    .xlrh-param-select-menu--portal,
+    .rh-app-select-dropdown-portal,
+    .rh-app-select-dropdown,
+    .rh-work-app-control-box.is-dropdown-open,
+    .rh-work-app-select-portal,
+    .rh-work-app-dropdown,
+    .xlrh-product-menu.is-open,
+    .xlrh-product-menu-popover,
+    .reverse-control-box.active-dropdown,
+    .reverse-dropdown.open,
+    .xlrh-ledger-export-menu.open,
+    .xlrh-ledger-export-menu-portal,
+    .xres-folder-menu,
+    .xres-feather-menu,
+    .xres-delete-menu,
+    .xlup-ref-column-menu,
+    .preset-context-menu,
+    .context-menu,
+    .channel-select-wrap.open,
+    .channel-select-dropdown
+) {
+    z-index: 100030 !important;
 }
 
 .rh-shell-container.rh-custom-text-color,
@@ -1243,15 +1271,29 @@ body.xlrh-dropdown-focus-active .rh-shell-container :is(select:focus, .comfy-wor
 }
 
 .rh-app-select-item-add {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    margin: 4px;
+    margin: 4px 4px 20px;
     padding: 10px;
     border: 1px dashed rgba(167, 139, 250, 0.3);
     border-radius: var(--rh-radius-md);
     background: transparent;
+}
+
+.rh-app-select-item-add::after {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    color: rgba(255, 255, 255, 0.46);
+    content: "长按拖动可改变排序";
+    font-size: 10px;
+    line-height: 12px;
+    pointer-events: none;
+    text-align: center;
 }
 
 .rh-app-select-add-icon {

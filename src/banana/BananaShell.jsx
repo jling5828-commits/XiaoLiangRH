@@ -27,7 +27,8 @@ import {
 import { readCompatLocalStorage, removeCompatLocalStorage } from "../utils/storageKeyCompat.js";
 import { pruneCompletedRhRuns } from "../runninghub/hooks/xlrhRunQueueRecords.js";
 import { ComfySettings } from "../comfy/ComfyShell.jsx";
-import { BANANA_AJI_ENDPOINTS, BANANA_AJI_MODELS, BANANA_GRS_ENDPOINT, BANANA_GRS_MODELS, fetchBananaBalance, fetchBananaModels, probeBananaProvider, resolveBananaRunConfig, runBananaImage, toBananaAjiBaseModel } from "./bananaApi.js";
+import { BANANA_AJI_ENDPOINTS, BANANA_AJI_MODELS, BANANA_GRS_ENDPOINT, BANANA_GRS_MODELS, fetchBananaBalance, fetchBananaModels, normalizeBananaAjiModelOptions, probeBananaProvider, resolveBananaRunConfig, runBananaImage, toBananaAjiBaseModel } from "./bananaApi.js";
+import { DEFAULT_BANANA_PROMPT_PRESET_FILES } from "./defaultBananaPromptPresetBundle.js";
 import "../components/WorkPanel/WorkPanel.css";
 import "../components/ImageUpload/ImageUpload.css";
 import "../runninghub/ui/RhWorkPanel.css";
@@ -42,12 +43,20 @@ const GRS = "grs";
 const BANANA_PRESET_FOLDER = "banana_presets";
 const BANANA_PROMPT_PRESET_STORAGE_KEY = "banana_prompt_presets";
 const BANANA_PRESET_MIGRATION_KEY = "banana_prompt_presets_migrated_to_data_folder_v1";
+const BANANA_DEFAULT_PRESETS_APPLIED_KEY = "banana_prompt_default_presets_applied_v1";
 const BANANA_AJI_CONTACT_QQ = "770466704";
 const BANANA_GRS_API_KEY_URL = "https://grsai.com/zh/dashboard/api-keys";
 const PROVIDER_LABELS = Object.freeze({ [AJI]: "AJI", [GRS]: "GRS" });
 const BALANCE_UNSET = "-";
 const BANANA_PARAM_MENU_Z_INDEX = 100020;
 const BANANA_PROMPT_MENU_Z_INDEX = 100030;
+const BANANA_PROMPT_HISTORY_LIMIT = 50;
+const BANANA_MAIN_IMAGE_SLOT = "main";
+const BANANA_REF_IMAGE_SLOTS = Object.freeze([
+    { key: "image2", label: "图二" },
+    { key: "image3", label: "图三" },
+    { key: "image4", label: "图四" },
+]);
 
 const IconRefresh = ({ className = "" }) => (
     <svg className={className} width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -165,6 +174,32 @@ function releaseUploadRecord(uploadRecord) {
     if (sessionId) xiaoliangRhReleaseUploadSession(sessionId).catch(() => {});
 }
 
+function hasBananaUpload(uploadRecord) {
+    return !!(uploadRecord?.base64 || uploadRecord?.uploadSessionId || uploadRecord?.previewBase64 || uploadRecord?.fileName);
+}
+
+function bananaSlotLabel(slotKey) {
+    if (slotKey === BANANA_MAIN_IMAGE_SLOT) return "图一";
+    return BANANA_REF_IMAGE_SLOTS.find((slot) => slot.key === slotKey)?.label || "图像";
+}
+
+function bananaImageEntries(mainUpload, refUploads, multiImageMode) {
+    const entries = [{ key: BANANA_MAIN_IMAGE_SLOT, record: mainUpload }].filter((entry) => hasBananaUpload(entry.record));
+    if (!multiImageMode) return entries;
+    for (const slot of BANANA_REF_IMAGE_SLOTS) {
+        const record = refUploads?.[slot.key];
+        if (hasBananaUpload(record)) entries.push({ key: slot.key, record });
+    }
+    return entries;
+}
+
+function bananaPromptWithImageLabels(prompt, entries, multiImageMode) {
+    const text = String(prompt || "");
+    if (!multiImageMode || !entries?.length) return text;
+    const labels = entries.map((entry, index) => `第${index + 1}张图片是${bananaSlotLabel(entry.key)}`).join("；");
+    return `${text.trim()}\n\n图片顺序说明：${labels}。用户提到图一、图二、图三、图四时，按上述对应关系理解。`.trim();
+}
+
 function formatRunStatus(run) {
     if (run.status === "success") return run.failedCount ? `完成 ${run.doneCount}/${run.total}，失败 ${run.failedCount}` : "已完成";
     if (run.status === "cancelled") return "已取消";
@@ -200,11 +235,29 @@ function safeBananaPresetFileName(value) {
 
 function normalizeBananaPreset(value, fileName) {
     if (!value || typeof value !== "object") return null;
-    const name = String(value.name || "").trim();
-    const prompt = String(value.prompt || "").trim();
+    const name = String(value.name || value.title || "").trim();
+    const prompt = String(value.prompt || value.content || "").trim();
     if (!name || !prompt) return null;
     const id = String(value.id || "").trim() || `banana_prompt_${safeBananaPresetFileName(fileName).replace(/\.json$/i, "")}`;
     return { id, name, prompt, updatedAt: Number(value.updatedAt || 0), fileName };
+}
+
+function normalizePromptHistory(list) {
+    return (Array.isArray(list) ? list : [])
+        .map((item) => String(item || "").trim())
+        .filter(Boolean)
+        .slice(0, BANANA_PROMPT_HISTORY_LIMIT);
+}
+
+function addPromptHistoryItem(list, prompt) {
+    const text = String(prompt || "").trim();
+    if (!text) return normalizePromptHistory(list);
+    return [text, ...normalizePromptHistory(list).filter((item) => item !== text)].slice(0, BANANA_PROMPT_HISTORY_LIMIT);
+}
+
+function promptHistoryLabel(prompt) {
+    const text = String(prompt || "").replace(/\s+/g, " ").trim();
+    return text.length > 22 ? `${text.slice(0, 22)}...` : text;
 }
 
 async function getBananaPresetFolder() {
@@ -228,6 +281,46 @@ function markBananaPromptPresetsMigrated() {
     try {
         localStorage.setItem(BANANA_PRESET_MIGRATION_KEY, "1");
     } catch (_) {}
+}
+
+function hasAppliedBananaDefaultPresets() {
+    try {
+        return localStorage.getItem(BANANA_DEFAULT_PRESETS_APPLIED_KEY) === "1";
+    } catch (_) {
+        return false;
+    }
+}
+
+function markBananaDefaultPresetsApplied() {
+    try {
+        localStorage.setItem(BANANA_DEFAULT_PRESETS_APPLIED_KEY, "1");
+    } catch (_) {}
+}
+
+async function restoreMissingBananaDefaultPresets(targetFolder) {
+    const folder = targetFolder || await getBananaPresetFolder();
+    const entries = await folder.getEntries();
+    const existing = new Set((entries || []).filter((entry) => entry?.isFile !== false).map((entry) => String(entry.name || "")));
+    let restored = 0;
+
+    for (const item of DEFAULT_BANANA_PROMPT_PRESET_FILES) {
+        const fileName = String(item?.fileName || "").trim();
+        if (!fileName || existing.has(fileName)) continue;
+        const preset = normalizeBananaPreset(item.preset, fileName);
+        if (!preset) continue;
+        const file = await folder.createFile(fileName, { overwrite: false });
+        await file.write(JSON.stringify(preset, null, 2), { format: uxpFormats.utf8 });
+        existing.add(fileName);
+        restored += 1;
+    }
+
+    return restored;
+}
+
+async function ensureBananaDefaultPromptPresets(folder) {
+    const restored = await restoreMissingBananaDefaultPresets(folder);
+    markBananaDefaultPresetsApplied();
+    return restored;
 }
 
 async function migrateBananaPromptPresets(folder) {
@@ -256,6 +349,7 @@ async function migrateBananaPromptPresets(folder) {
 
 async function loadBananaPromptPresets() {
     const folder = await getBananaPresetFolder();
+    await ensureBananaDefaultPromptPresets(folder);
     await migrateBananaPromptPresets(folder);
     const entries = (await folder.getEntries()).sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh-Hans-CN"));
     const out = [];
@@ -307,11 +401,11 @@ function bananaParamMenuStyle(anchor) {
     const rect = anchor.getBoundingClientRect();
     const margin = 8;
     const left = Math.max(margin, Math.min(rect.left, window.innerWidth - rect.width - margin));
-    const maxHeight = Math.max(140, Math.min(292, window.innerHeight - rect.bottom - margin - 5));
+    const maxHeight = Math.max(140, Math.min(292, window.innerHeight - rect.bottom - margin));
     return {
         position: "fixed",
         left,
-        top: rect.bottom + 5,
+        top: rect.bottom + 2,
         width: rect.width,
         maxHeight,
         zIndex: BANANA_PARAM_MENU_Z_INDEX,
@@ -322,13 +416,32 @@ function bananaPromptMenuStyle(anchor) {
     if (!anchor || typeof window === "undefined") return null;
     const rect = anchor.getBoundingClientRect();
     const margin = 8;
+    const gap = 6;
     const width = Math.min(260, Math.max(210, rect.width + 188));
-    return {
+    const below = window.innerHeight - rect.bottom - margin - gap;
+    const above = rect.top - margin - gap;
+    const openUp = below < 170 && above > below;
+    const style = {
         position: "fixed",
         right: Math.max(margin, window.innerWidth - rect.right),
-        top: rect.bottom + 6,
         width: Math.min(width, window.innerWidth - margin * 2),
-        maxHeight: Math.max(150, Math.min(310, window.innerHeight - rect.bottom - margin - 6)),
+        maxHeight: Math.max(150, Math.min(310, openUp ? above : below)),
+        zIndex: BANANA_PROMPT_MENU_Z_INDEX,
+    };
+    if (openUp) style.bottom = Math.max(margin, window.innerHeight - rect.top + gap);
+    else style.top = rect.bottom + gap;
+    return style;
+}
+
+function bananaPromptPresetButtonStyle(anchor) {
+    if (!anchor) return null;
+    const rect = anchor.getBoundingClientRect();
+    return {
+        position: "fixed",
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
         zIndex: BANANA_PROMPT_MENU_Z_INDEX,
     };
 }
@@ -351,7 +464,7 @@ function BananaTopBar({ balance, loading, onRefresh, isSettingsOpen, onToggleVie
             {helpOpen && <div className="xl-popup-overlay" onClick={() => setHelpOpen(false)}><div className="xl-popup-dialog rh-help-dialog" role="dialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
                 <div className="xl-popup-icon rh-help-icon">?</div>
                 <div className="xl-popup-title">Banana 使用说明</div>
-                <div className="xl-popup-body rh-help-body"><p>先在设置页账户管理中填写 AJI 或 GRS 的 API Key，并查询余额刷新模型。</p><p>主页面参数设置可选择供应商、模型、尺寸、并发和超时；提示词可直接在文本框输入。</p><p>捕获图像会读取当前 Photoshop 画面和选区位置；选区不是 1:1 时会提示，可立即清空后重选。</p><p>使用并发时会同时提交多份任务，等整批任务全部结束后再统一保存并回传；失败任务会显示在任务队列。</p></div>
+                <div className="xl-popup-body rh-help-body"><p>插件可在 Photoshop 内快捷调用 Banana 生图模型。</p><ol className="rh-help-list"><li>在设置填写 AJI 或 GRS API Key，并查询余额刷新模型。</li><li>选择供应商、模型、尺寸和并发，填写提示词。</li><li>点击捕获图像，点击开始运行，等待回图。</li></ol></div>
                 <div className="xl-popup-actions"><button type="button" className="xl-btn xl-btn-primary" onClick={() => setHelpOpen(false)}>知道了</button></div>
             </div></div>}
         </>
@@ -390,6 +503,10 @@ function BananaPromptPresetMenu({ presets, presetName, setPresetName, currentPro
     const canSave = String(currentPrompt || "").trim() && String(presetName || "").trim();
     return (
         <div className="banana-prompt-preset-menu" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+            <div className="banana-prompt-preset-save">
+                <input value={presetName} onChange={(event) => setPresetName(event.target.value)} placeholder="预设名称" />
+                <button type="button" disabled={!canSave} onClick={onSave}>保存</button>
+            </div>
             <div className="banana-prompt-preset-list">
                 {!items.length ? (
                     <div className="banana-prompt-preset-empty">暂无提示词预设</div>
@@ -409,9 +526,24 @@ function BananaPromptPresetMenu({ presets, presetName, setPresetName, currentPro
                     </div>
                 ))}
             </div>
-            <div className="banana-prompt-preset-save">
-                <input value={presetName} onChange={(event) => setPresetName(event.target.value)} placeholder="预设名称" />
-                <button type="button" disabled={!canSave} onClick={onSave}>保存</button>
+        </div>
+    );
+}
+
+function BananaPromptHistoryMenu({ history, onSelect }) {
+    const items = normalizePromptHistory(history);
+    return (
+        <div className="banana-prompt-preset-menu banana-prompt-history-menu" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+            <div className="banana-prompt-preset-list banana-prompt-history-list">
+                {!items.length ? (
+                    <div className="banana-prompt-preset-empty">暂无历史提示词</div>
+                ) : items.map((item, index) => (
+                    <div key={`${index}_${item}`} className="banana-prompt-preset-item banana-prompt-history-item">
+                        <button type="button" className="banana-prompt-preset-select" onClick={() => onSelect(item)} title={item}>
+                            {promptHistoryLabel(item)}
+                        </button>
+                    </div>
+                ))}
             </div>
         </div>
     );
@@ -423,19 +555,24 @@ function BananaHome({ state, actions }) {
     const [captureOpen, setCaptureOpen] = useState(true);
     const [promptOpen, setPromptOpen] = useState(true);
     const [promptPresetOpen, setPromptPresetOpen] = useState(false);
+    const [promptHistoryOpen, setPromptHistoryOpen] = useState(false);
     const [promptPresetMenuStyle, setPromptPresetMenuStyle] = useState(null);
+    const [promptHistoryMenuStyle, setPromptHistoryMenuStyle] = useState(null);
+    const [promptPresetButtonStyle, setPromptPresetButtonStyle] = useState(null);
+    const [promptHistoryButtonStyle, setPromptHistoryButtonStyle] = useState(null);
     const [promptPresetName, setPromptPresetName] = useState("");
     const paramsRef = useRef(null);
     const paramsMenuRef = useRef(null);
     const promptPresetBtnRef = useRef(null);
     const promptPresetMenuRef = useRef(null);
+    const promptHistoryBtnRef = useRef(null);
+    const promptHistoryMenuRef = useRef(null);
     const models = state.models[state.provider] || [];
     const rawActiveModel = state.modelByProvider[state.provider] || "";
     const activeModel = state.provider === AJI ? toBananaAjiBaseModel(rawActiveModel) : rawActiveModel;
     const rawModelOptions = models.length ? models : (state.provider === GRS ? BANANA_GRS_MODELS : BANANA_AJI_MODELS);
-    const modelOptions = state.provider === AJI
-        ? [...new Set(rawModelOptions.map(toBananaAjiBaseModel).filter(Boolean))]
-        : rawModelOptions;
+    const modelOptions = state.provider === AJI ? normalizeBananaAjiModelOptions(rawModelOptions) : rawModelOptions;
+    const displayModel = modelOptions.includes(activeModel) ? activeModel : modelOptions[0] || "";
     useEffect(() => {
         if (!paramsOpen) return undefined;
         const onMouseDown = (event) => {
@@ -449,21 +586,29 @@ function BananaHome({ state, actions }) {
         return () => document.removeEventListener("mousedown", onMouseDown);
     }, [paramsOpen]);
     useEffect(() => {
-        if (!promptPresetOpen) return undefined;
+        if (!promptPresetOpen && !promptHistoryOpen) return undefined;
         const onMouseDown = (event) => {
             const target = event.target;
             if (promptPresetBtnRef.current?.contains(target)) return;
             if (promptPresetMenuRef.current?.contains(target)) return;
+            if (promptHistoryBtnRef.current?.contains(target)) return;
+            if (promptHistoryMenuRef.current?.contains(target)) return;
             setPromptPresetOpen(false);
+            setPromptHistoryOpen(false);
         };
         document.addEventListener("mousedown", onMouseDown);
         return () => document.removeEventListener("mousedown", onMouseDown);
-    }, [promptPresetOpen]);
+    }, [promptPresetOpen, promptHistoryOpen]);
     const refreshParamMenuStyle = useCallback(() => {
         setParamMenuStyle(bananaParamMenuStyle(paramsRef.current));
     }, []);
     const refreshPromptPresetMenuStyle = useCallback(() => {
         setPromptPresetMenuStyle(bananaPromptMenuStyle(promptPresetBtnRef.current));
+        setPromptPresetButtonStyle(bananaPromptPresetButtonStyle(promptPresetBtnRef.current));
+    }, []);
+    const refreshPromptHistoryMenuStyle = useCallback(() => {
+        setPromptHistoryMenuStyle(bananaPromptMenuStyle(promptHistoryBtnRef.current));
+        setPromptHistoryButtonStyle(bananaPromptPresetButtonStyle(promptHistoryBtnRef.current));
     }, []);
     useLayoutEffect(() => {
         if (!paramsOpen) {
@@ -481,6 +626,7 @@ function BananaHome({ state, actions }) {
     useLayoutEffect(() => {
         if (!promptPresetOpen) {
             setPromptPresetMenuStyle(null);
+            setPromptPresetButtonStyle(null);
             return undefined;
         }
         refreshPromptPresetMenuStyle();
@@ -491,11 +637,25 @@ function BananaHome({ state, actions }) {
             window.removeEventListener("resize", refreshPromptPresetMenuStyle);
         };
     }, [promptPresetOpen, refreshPromptPresetMenuStyle]);
+    useLayoutEffect(() => {
+        if (!promptHistoryOpen) {
+            setPromptHistoryMenuStyle(null);
+            setPromptHistoryButtonStyle(null);
+            return undefined;
+        }
+        refreshPromptHistoryMenuStyle();
+        window.addEventListener("scroll", refreshPromptHistoryMenuStyle, true);
+        window.addEventListener("resize", refreshPromptHistoryMenuStyle);
+        return () => {
+            window.removeEventListener("scroll", refreshPromptHistoryMenuStyle, true);
+            window.removeEventListener("resize", refreshPromptHistoryMenuStyle);
+        };
+    }, [promptHistoryOpen, refreshPromptHistoryMenuStyle]);
     const paramsMenu = (
         <div ref={paramsMenuRef} className="banana-param-menu banana-param-menu--portal" style={paramMenuStyle}>
             <div className="banana-controls">
                 <CustomSelect label="供应商" value={state.provider} displayValue={PROVIDER_LABELS[state.provider]} options={[AJI, GRS]} getItemLabel={(item) => PROVIDER_LABELS[item]} onChange={actions.setProvider} dropdownPlacement="down" useDropdownPortal />
-                <CustomSelect label="模型" value={activeModel || modelOptions[0] || ""} displayValue={activeModel || modelOptions[0] || "请刷新模型"} options={modelOptions} onChange={actions.setModel} dropdownPlacement="down" useDropdownPortal />
+                <CustomSelect label="模型" value={displayModel} displayValue={displayModel || "请刷新模型"} options={modelOptions} onChange={actions.setModel} dropdownPlacement="down" useDropdownPortal />
                 <CustomSelect label="尺寸" value={state.size} options={["1K", "2K", "4K"]} onChange={actions.setSize} dropdownPlacement="down" useDropdownPortal />
                 <Stepper label="并发" value={state.concurrency} min={1} max={8} onChange={actions.setConcurrency} />
                 <Stepper label="超时" value={state.timeoutSec} min={60} max={1800} onChange={actions.setTimeoutSec} suffix="s" />
@@ -503,7 +663,7 @@ function BananaHome({ state, actions }) {
         </div>
     );
     const promptPresetMenu = (
-        <div ref={promptPresetMenuRef} style={promptPresetMenuStyle}>
+        <div ref={promptPresetMenuRef} className="banana-prompt-preset-menu-portal" style={promptPresetMenuStyle}>
             <BananaPromptPresetMenu
                 presets={state.promptPresets}
                 presetName={promptPresetName}
@@ -520,11 +680,24 @@ function BananaHome({ state, actions }) {
             />
         </div>
     );
+    const promptHistoryMenu = (
+        <div ref={promptHistoryMenuRef} className="banana-prompt-preset-menu-portal" style={promptHistoryMenuStyle}>
+            <BananaPromptHistoryMenu
+                history={state.promptHistory}
+                onSelect={(item) => {
+                    actions.setPrompt(item || "");
+                    setPromptHistoryOpen(false);
+                }}
+            />
+        </div>
+    );
     return <div className="banana-home">
         <div ref={paramsRef} className={"banana-param-dropdown" + (paramsOpen ? " is-open" : "")}>
             <button type="button" className="banana-param-trigger" onClick={() => setParamsOpen((value) => !value)} aria-expanded={paramsOpen}>
-                <span className="banana-param-trigger-label">参数设置</span>
-                <span className={"banana-param-trigger-caret" + (paramsOpen ? " is-open" : "")} />
+                <span className="banana-param-trigger-content">
+                    <span className="banana-param-trigger-label">参数设置</span>
+                    <span className={"banana-param-trigger-caret" + (paramsOpen ? " is-open" : "")} />
+                </span>
             </button>
             <BananaLatencyToast result={state.probeResult} />
             {paramsOpen && paramMenuStyle && typeof document !== "undefined" && document.body
@@ -537,21 +710,75 @@ function BananaHome({ state, actions }) {
                 {state.submitting ? "正在提交..." : "开始运行"}
             </button>
             <div className="rh-upload-status-bar banana-status-bar">
-                <div className="rh-status-text">{state.statusText || "就绪"}</div>
-                <div className="banana-status-route">当前线路：{state.endpointLabel}</div>
+                <div className="rh-status-text banana-status-line" title={`${state.statusText || "就绪"} 当前线路：${state.endpointLabel}`}>
+                    <span>{state.statusText || "就绪"}</span>
+                    <span className="banana-status-route">当前线路：{state.endpointLabel}</span>
+                </div>
                 <div className="rh-progress-bar"><div className="rh-progress-fill" style={{ width: `${state.progress}%` }} /></div>
             </div>
         </div>
         <div className={`xlrh-card banana-capture-card ${captureOpen ? "" : "is-collapsed"}`}>
             <div className="card-header" onClick={() => setCaptureOpen((value) => !value)}>
                 <span className="header-title"><span className="title-icon">📸</span>捕获图像</span>
+                <button
+                    type="button"
+                    className={`banana-prompt-preset-btn banana-multi-image-btn ${state.multiImageMode ? "is-open" : ""}`}
+                    title="多图模式"
+                    aria-label="多图模式"
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        actions.setMultiImageMode(!state.multiImageMode);
+                    }}
+                >
+                    多图
+                </button>
                 <div className={`collapse-arrow ${captureOpen ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
             </div>
-            <div className={`card-content ${captureOpen ? "" : "collapsed"}`}><RhImagePreviewField label="图像" pending={state.pendingUpload} busy={state.capturing} onCapture={actions.capture} onClear={actions.clearCapture} /></div>
+            <div className={`card-content ${captureOpen ? "" : "collapsed"}`}>
+                {state.multiImageMode ? (
+                    <div className="banana-multi-capture">
+                        <RhImagePreviewField
+                            label="图一"
+                            pending={state.pendingUpload}
+                            busy={state.capturing === BANANA_MAIN_IMAGE_SLOT}
+                            onCapture={() => actions.capture(BANANA_MAIN_IMAGE_SLOT)}
+                            onClear={() => actions.clearCapture(BANANA_MAIN_IMAGE_SLOT)}
+                        />
+                        <div className="banana-multi-ref-row">
+                            {BANANA_REF_IMAGE_SLOTS.map((slot) => (
+                                <RhImagePreviewField
+                                    key={slot.key}
+                                    label={slot.label}
+                                    pending={state.multiUploads?.[slot.key]}
+                                    busy={state.capturing === slot.key}
+                                    onCapture={() => actions.capture(slot.key)}
+                                    onClear={() => actions.clearCapture(slot.key)}
+                                />
+                            ))}
+                        </div>
+                    </div>
+                ) : (
+                    <RhImagePreviewField label="图像" pending={state.pendingUpload} busy={!!state.capturing} onCapture={actions.capture} onClear={actions.clearCapture} />
+                )}
+            </div>
         </div>
         <div className={`xlrh-card banana-prompt-card ${promptOpen ? "" : "is-collapsed"}`}>
             <div className="card-header" onClick={() => setPromptOpen((value) => !value)}>
                 <span className="header-title"><span className="title-icon">📝</span>提示词</span>
+                <button
+                    ref={promptHistoryBtnRef}
+                    type="button"
+                    className={`banana-prompt-preset-btn ${promptHistoryOpen ? "is-open" : ""}`}
+                    title="历史提示词"
+                    aria-label="历史提示词"
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        setPromptPresetOpen(false);
+                        setPromptHistoryOpen((value) => !value);
+                    }}
+                >
+                    历史
+                </button>
                 <button
                     ref={promptPresetBtnRef}
                     type="button"
@@ -560,6 +787,7 @@ function BananaHome({ state, actions }) {
                     aria-label="提示词预设"
                     onClick={(event) => {
                         event.stopPropagation();
+                        setPromptHistoryOpen(false);
                         setPromptPresetOpen((value) => !value);
                     }}
                 >
@@ -569,6 +797,37 @@ function BananaHome({ state, actions }) {
             </div>
             {promptPresetOpen && promptPresetMenuStyle && typeof document !== "undefined" && document.body
                 ? createPortal(promptPresetMenu, document.body)
+                : null}
+            {promptHistoryOpen && promptHistoryMenuStyle && typeof document !== "undefined" && document.body
+                ? createPortal(promptHistoryMenu, document.body)
+                : null}
+            {promptPresetOpen && promptPresetButtonStyle && typeof document !== "undefined" && document.body
+                ? createPortal(
+                    <button
+                        type="button"
+                        className="banana-prompt-preset-btn banana-prompt-preset-btn--portal is-open"
+                        style={promptPresetButtonStyle}
+                        tabIndex={-1}
+                        aria-hidden="true"
+                    >
+                        预设
+                    </button>,
+                    document.body
+                )
+                : null}
+            {promptHistoryOpen && promptHistoryButtonStyle && typeof document !== "undefined" && document.body
+                ? createPortal(
+                    <button
+                        type="button"
+                        className="banana-prompt-preset-btn banana-prompt-preset-btn--portal is-open"
+                        style={promptHistoryButtonStyle}
+                        tabIndex={-1}
+                        aria-hidden="true"
+                    >
+                        历史
+                    </button>,
+                    document.body
+                )
                 : null}
             <div className={`card-content ${promptOpen ? "" : "collapsed"}`}><textarea className="banana-prompt-textarea" value={state.prompt} onChange={(event) => actions.setPrompt(event.target.value)} placeholder="描述想要生成或修改的图像效果..." /></div>
         </div>
@@ -689,7 +948,10 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
     const [timeoutSec, setTimeoutSec] = usePersistedState("banana_timeout_sec", 600);
     const [prompt, setPrompt] = useState("");
     const [promptPresets, setPromptPresets] = useState([]);
+    const [promptHistory, setPromptHistory] = usePersistedState("banana_prompt_history", []);
     const [pendingUpload, setPendingUpload] = usePersistedState("banana_pending_upload", null);
+    const [multiImageMode, setMultiImageMode] = usePersistedState("banana_multi_image_mode", false);
+    const [multiUploads, setMultiUploads] = usePersistedState("banana_multi_uploads", {});
     const [balanceByProvider, setBalanceByProvider] = usePersistedState("banana_balance_by_provider", { [AJI]: null, [GRS]: null });
     const [runs, setRuns] = useState([]);
     const [capturing, setCapturing] = useState(false);
@@ -699,6 +961,7 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
     const [activeEndpointByProvider, setActiveEndpointByProvider] = usePersistedState("banana_active_endpoint_by_provider", { [AJI]: "", [GRS]: "" });
     const [probeResult, setProbeResult] = useState(null);
     const cancelRefs = useRef({});
+    const submitBusyRef = useRef(null);
     const autoPlaceQueueRef = useRef(Promise.resolve());
     const { confirmCaptureSelection, warningDialog } = useSquareSelectionWarning(pushStatus);
     const isHome = page === "home";
@@ -751,7 +1014,7 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
             const [balanceResult, modelResult] = await Promise.allSettled([fetchBananaBalance(checkedConfig), fetchBananaModels(checkedConfig)]);
             if (balanceResult.status === "fulfilled") setBalanceByProvider((current) => ({ ...current, [provider]: balanceResult.value }));
             if (modelResult.status === "fulfilled") {
-                const list = modelResult.value;
+                const list = provider === AJI ? normalizeBananaAjiModelOptions(modelResult.value) : modelResult.value;
                 setModels((current) => ({ ...current, [provider]: list }));
                 setModelByProvider((current) => {
                     const currentModel = provider === AJI ? toBananaAjiBaseModel(current[provider]) : current[provider];
@@ -773,10 +1036,20 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
         finally { setRefreshing(false); }
     }, [config, modelByProvider, provider, pushStatus, setActiveEndpointByProvider, setBalanceByProvider, setModelByProvider, setModels, showProbeResult]);
 
-    const clearCapture = useCallback(() => {
-        releaseUploadRecord(pendingUpload);
-        setPendingUpload(null);
-    }, [pendingUpload, setPendingUpload]);
+    const clearCapture = useCallback((slotKey = BANANA_MAIN_IMAGE_SLOT) => {
+        const key = slotKey || BANANA_MAIN_IMAGE_SLOT;
+        if (key === BANANA_MAIN_IMAGE_SLOT) {
+            releaseUploadRecord(pendingUpload);
+            setPendingUpload(null);
+            return;
+        }
+        releaseUploadRecord(multiUploads?.[key]);
+        setMultiUploads((current) => {
+            const next = { ...(current || {}) };
+            delete next[key];
+            return next;
+        });
+    }, [multiUploads, pendingUpload, setMultiUploads, setPendingUpload]);
 
     const savePromptPreset = useCallback(async (name) => {
         const presetName = String(name || "").trim();
@@ -808,20 +1081,26 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
         pushStatus("已删除提示词预设", 2200);
     }, [normalizedPromptPresets, pushStatus]);
 
-    const capture = useCallback(async () => {
+    const capture = useCallback(async (slotKey = BANANA_MAIN_IMAGE_SLOT) => {
         if (capturing) return;
-        const okay = await confirmCaptureSelection({ mode: "canvas", clearCapture, requireSelection: true });
+        const key = slotKey || BANANA_MAIN_IMAGE_SLOT;
+        const previous = key === BANANA_MAIN_IMAGE_SLOT ? pendingUpload : multiUploads?.[key];
+        const okay = await confirmCaptureSelection({ mode: "canvas", clearCapture: () => clearCapture(key), requireSelection: true });
         if (!okay) return;
-        setCapturing(true);
+        setCapturing(key);
         try {
-            const item = uploadFromCapture(await captureBananaImage(sharedSettings.uploadLongEdgeMax, sharedSettings.uploadImageFormat), pendingUpload);
+            const item = uploadFromCapture(await captureBananaImage(sharedSettings.uploadLongEdgeMax, sharedSettings.uploadImageFormat), previous);
             if (!item) throw new Error("图像捕获失败");
-            releaseUploadRecord(pendingUpload);
-            setPendingUpload(item);
-            pushStatus("图像已捕获", 2000);
+            releaseUploadRecord(previous);
+            if (key === BANANA_MAIN_IMAGE_SLOT) {
+                setPendingUpload(item);
+            } else {
+                setMultiUploads((current) => ({ ...(current || {}), [key]: item }));
+            }
+            pushStatus(`${bananaSlotLabel(key)}已捕获`, 2000);
         } catch (error) { pushStatus(`捕获失败：${error?.message || error}`, 5000); }
         finally { setCapturing(false); }
-    }, [capturing, clearCapture, confirmCaptureSelection, pendingUpload, pushStatus, setPendingUpload, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax]);
+    }, [capturing, clearCapture, confirmCaptureSelection, multiUploads, pendingUpload, pushStatus, setMultiUploads, setPendingUpload, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax]);
 
     const enqueueAutoPlace = useCallback((savedFileNames, groupName, bounds, placeToken, docId, options = {}) => {
         const prev = autoPlaceQueueRef.current.catch(() => {});
@@ -833,46 +1112,77 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
     const run = useCallback(async () => {
         const fallbackModels = provider === GRS ? BANANA_GRS_MODELS : BANANA_AJI_MODELS;
         const storedModel = modelByProvider[provider] || fallbackModels[0] || "";
-        const model = provider === AJI ? toBananaAjiBaseModel(storedModel) : storedModel;
+        const model = provider === AJI ? normalizeBananaAjiModelOptions([storedModel])[0] : storedModel;
         if (!String(config.apiKey || "").trim()) return pushStatus("请先在账户管理中填写 API Key", 3500);
         if (!model) return pushStatus("请先刷新并选择模型", 3500);
-        if (submitting) return;
+        if (submitBusyRef.current) return;
+        const submitLock = Symbol("bananaSubmit");
+        const releaseSubmitLock = () => {
+            if (submitBusyRef.current !== submitLock) return;
+            submitBusyRef.current = null;
+            setSubmitting(false);
+        };
+        submitBusyRef.current = submitLock;
+        setSubmitting(true);
         let image = pendingUpload;
         if (!image?.base64 && !image?.uploadSessionId) {
             const okay = await confirmCaptureSelection({ mode: "canvas", clearCapture, requireSelection: true });
-            if (!okay) return;
-            setCapturing(true);
+            if (!okay) {
+                releaseSubmitLock();
+                return;
+            }
+            setCapturing(BANANA_MAIN_IMAGE_SLOT);
             try { image = uploadFromCapture(await captureBananaImage(sharedSettings.uploadLongEdgeMax, sharedSettings.uploadImageFormat), pendingUpload); }
             finally { setCapturing(false); }
-            if (!image) return pushStatus("图像捕获失败", 4000);
+            if (!image) {
+                releaseSubmitLock();
+                return pushStatus("图像捕获失败", 4000);
+            }
             releaseUploadRecord(pendingUpload);
             setPendingUpload(image);
         }
+        let imageEntries = bananaImageEntries(image, multiUploads, multiImageMode);
         try {
-            image = await materializeUploadRecord(image);
+            imageEntries = await Promise.all(imageEntries.map(async (entry) => ({ ...entry, record: await materializeUploadRecord(entry.record) })));
+            image = imageEntries.find((entry) => entry.key === BANANA_MAIN_IMAGE_SLOT)?.record;
             setPendingUpload(image);
+            if (multiImageMode) {
+                setMultiUploads((current) => {
+                    const next = { ...(current || {}) };
+                    for (const entry of imageEntries) {
+                        if (entry.key !== BANANA_MAIN_IMAGE_SLOT) next[entry.key] = entry.record;
+                    }
+                    return next;
+                });
+            }
         } catch (error) {
+            releaseSubmitLock();
             return pushStatus(`图像编码失败：${error?.message || error}`, 5000);
         }
-        if (!image?.base64) return pushStatus("图像编码失败", 4000);
+        if (!image?.base64) {
+            releaseSubmitLock();
+            return pushStatus("图像编码失败", 4000);
+        }
+        const requestImages = imageEntries.map((entry) => entry.record).filter((item) => item?.base64);
         const runId = `banana_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         const total = Math.max(1, Math.min(8, Number(concurrency) || 1));
         const timeoutMs = Math.max(60, Number(timeoutSec) || 600) * 1000;
         const placeContext = normalizePlaceContext({ docId: image?.docId, bounds: image?.bounds }) || await recordPlaceContext();
-        const promptSnapshot = String(prompt || "");
+        const promptSnapshot = bananaPromptWithImageLabels(prompt, imageEntries, multiImageMode);
         const task = { model, size, prompt: promptSnapshot, timeoutMs };
+        setPromptHistory((items) => addPromptHistoryItem(items, prompt));
         setPrompt("");
         cancelRefs.current[runId] = false;
         setSubmitting(true);
         setStatusText(total > 1 ? `并发执行中 0/${total}` : "正在提交");
-        setRuns((items) => [...items, { id: runId, status: "running", progress: 5, stageText: "准备任务", startTime: Date.now(), elapsedSec: 0, provider, model, total, doneCount: 0, failedCount: 0, batchTotal: total, batchImageTotal: total, batchDone: 0, pendingUploads: { main: image } }]);
+        setRuns((items) => [...items, { id: runId, status: "running", progress: 5, stageText: "准备任务", startTime: Date.now(), elapsedSec: 0, provider, model, total, doneCount: 0, failedCount: 0, batchTotal: total, batchImageTotal: total, batchDone: 0, pendingUploads: Object.fromEntries(imageEntries.map((entry) => [entry.key, entry.record])) }]);
         try {
             const runConfig = await resolveBananaRunConfig(config, task);
             setActiveEndpointByProvider((current) => ({ ...current, [provider]: runConfig.endpointLabel || runConfig.baseUrl }));
             showProbeResult({ ok: true, latencyMs: runConfig.latencyMs, label: runConfig.endpointLabel || runConfig.baseUrl });
             updateRun(runId, { stageText: `线路 ${runConfig.endpointLabel || runConfig.baseUrl}`, progress: 10 });
             let settled = 0;
-            const requests = Array.from({ length: total }, (_, index) => runBananaImage(runConfig, task, image)
+            const requests = Array.from({ length: total }, (_, index) => runBananaImage(runConfig, task, requestImages)
                 .then((urls) => ({ index, urls }), (error) => ({ index, error }))
                 .then((result) => {
                     settled += 1;
@@ -880,6 +1190,7 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
                     setStatusText(total > 1 ? `并发执行中 ${settled}/${total}` : "执行中");
                     return result;
                 }));
+            releaseSubmitLock();
             const results = await Promise.all(requests);
             if (cancelRefs.current[runId]) throw new Error("已取消");
             updateRun(runId, { stageText: total > 1 ? "并发结束，统一保存回图" : "保存回图", progress: 74 });
@@ -922,9 +1233,9 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
             if (!cancelled) playSoundFail({ fileName: readFailSoundFile(sharedSettings.failSoundFile) });
         } finally {
             delete cancelRefs.current[runId];
-            setSubmitting(false);
+            releaseSubmitLock();
         }
-    }, [clearCapture, concurrency, config, confirmCaptureSelection, enqueueAutoPlace, modelByProvider, pendingUpload, prompt, provider, pushStatus, setActiveEndpointByProvider, setBalanceByProvider, setPendingUpload, sharedSettings.failSoundFile, sharedSettings.successSoundFile, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax, showProbeResult, size, submitting, timeoutSec, updateRun]);
+    }, [clearCapture, concurrency, config, confirmCaptureSelection, enqueueAutoPlace, modelByProvider, multiImageMode, multiUploads, pendingUpload, prompt, provider, pushStatus, setActiveEndpointByProvider, setBalanceByProvider, setMultiUploads, setPendingUpload, setPromptHistory, sharedSettings.failSoundFile, sharedSettings.successSoundFile, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax, showProbeResult, size, timeoutSec, updateRun]);
 
     const dismiss = useCallback((id) => {
         cancelRefs.current[id] = true;
@@ -947,8 +1258,8 @@ export function BananaShell({ activeProduct = "banana", onChangeProduct, sharedS
     const setModel = useCallback((value) => setModelByProvider((current) => ({ ...current, [provider]: provider === AJI ? toBananaAjiBaseModel(value) : value })), [provider, setModelByProvider]);
     const balanceDisplay = formatBananaBalance(provider, balanceByProvider[provider]);
     const endpointLabel = providerEndpointLabel(provider, { label: activeEndpointByProvider[provider] });
-    const state = { provider, ajiApiKey, grsApiKey, models, modelByProvider, size, concurrency, timeoutSec, prompt, promptPresets: normalizedPromptPresets, pendingUpload, capturing, submitting, refreshing, statusText, progress: [...runs].reverse().find((run) => run.status === "running")?.progress || 0, queueRuns, balance: balanceDisplay, endpointLabel, probeResult };
-    const actions = { setProvider, setAjiApiKey, setGrsApiKey, setModel, setSize, setConcurrency, setTimeoutSec, setPrompt, savePromptPreset, deletePromptPreset, refresh, capture, clearCapture, run, dismiss: dismissQueue, retryPlace: retryQueue, pushStatus };
+    const state = { provider, ajiApiKey, grsApiKey, models, modelByProvider, size, concurrency, timeoutSec, prompt, promptPresets: normalizedPromptPresets, promptHistory, pendingUpload, multiImageMode, multiUploads, capturing, submitting, refreshing, statusText, progress: [...runs].reverse().find((run) => run.status === "running")?.progress || 0, queueRuns, balance: balanceDisplay, endpointLabel, probeResult };
+    const actions = { setProvider, setAjiApiKey, setGrsApiKey, setModel, setSize, setConcurrency, setTimeoutSec, setPrompt, setMultiImageMode, savePromptPreset, deletePromptPreset, refresh, capture, clearCapture, run, dismiss: dismissQueue, retryPlace: retryQueue, pushStatus };
     return <>
         {warningDialog}
         <BananaTopBar balance={state.balance} loading={refreshing} onRefresh={refresh} isSettingsOpen={!isHome} onToggleView={() => setPage((current) => current === "home" ? "settings" : "home")} />

@@ -187,6 +187,10 @@
     overflow: visible;
 }
 
+.xlrh-param-select-box--portal-control {
+    pointer-events: none;
+}
+
 .xlrh-param-select-menu--open .xlrh-param-select-item {
     animation: xlrh-select-item-in 0.15s ease backwards;
 }

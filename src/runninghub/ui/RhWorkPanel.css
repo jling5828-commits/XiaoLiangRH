@@ -70,28 +70,32 @@
 .rh-work-app-control-box {
     position: relative;
     z-index: 10;
-    display: flex;
-    align-items: center;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
     width: 100%;
     min-width: 0;
     height: 36px;
-    border: 1px solid var(--rh-panel-line);
+    min-height: 36px;
+    overflow: visible;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(8, 12, 20, 0.5);
     box-sizing: border-box;
-    color: var(--rh-panel-text);
-    transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    color: rgba(255, 255, 255, 0.92);
+    transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.rh-work-app-control-box:hover,
-.rh-work-app-control-box.is-dropdown-open {
-    border-color: rgba(90, 200, 250, 0.48);
-    background: rgba(12, 20, 28, 0.68);
+.rh-work-app-control-box:hover {
+    border-color: rgba(255, 190, 104, 0.34);
+    background: rgba(10, 16, 26, 0.76);
 }
 
 .rh-work-app-control-box.is-dropdown-open {
     z-index: 100020;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
+    border-color: rgba(255, 190, 104, 0.52);
+    background: rgba(11, 15, 24, 0.96);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 190, 104, 0.08);
 }
 
 .rh-work-app-control-label {
@@ -118,8 +122,12 @@
     align-items: center;
     min-width: 0;
     height: 100%;
+    grid-column: 1;
+    width: 100%;
+    box-sizing: border-box;
+    gap: 6px;
     padding: 0 30px 0 10px;
-    overflow: hidden;
+    overflow: hidden visible;
     cursor: pointer;
 }
 
@@ -127,8 +135,9 @@
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
-    color: var(--rh-panel-text);
+    color: rgba(255, 255, 255, 0.91);
     font-size: 13px;
+    line-height: 1.35;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
@@ -141,11 +150,11 @@
     block-size: 18px;
     display: inline-grid;
     place-items: center;
-    color: rgba(255, 255, 255, 0.44);
+    color: rgba(255, 255, 255, 0.42);
     font-size: 0;
     line-height: 1;
     transform: translateY(-50%);
-    transition: color 160ms ease;
+    transition: color 0.16s ease;
 }
 
 .rh-work-app-control-caret::before {
@@ -159,7 +168,12 @@
 }
 
 .rh-work-app-control-caret.open {
-    color: var(--rh-panel-accent);
+    color: rgba(255, 255, 255, 0.94);
+}
+
+.rh-work-app-control-box:hover .rh-work-app-control-caret,
+.rh-work-app-control-box.is-dropdown-open .rh-work-app-control-caret {
+    color: rgba(255, 255, 255, 0.94);
 }
 
 .rh-work-app-control-caret.open::before {
@@ -178,15 +192,15 @@
     flex-direction: column;
     overflow: hidden;
     box-sizing: border-box;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 9px;
-    background: rgba(24, 27, 34, 0.98);
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.42);
-    animation: xlrh-rh-dropdown-in 150ms ease-out both;
+    border: 1px solid rgba(255, 190, 104, 0.24);
+    border-radius: 8px;
+    background: rgba(15, 19, 28, 0.98);
+    box-shadow: 0 15px 32px rgba(0, 0, 0, 0.34);
+    animation: xlrh-rh-dropdown-in 0.14s ease both;
 }
 
 .rh-work-app-dropdown.closing {
-    animation: xlrh-rh-dropdown-out 120ms ease-in both;
+    animation: xlrh-rh-dropdown-out 0.15s ease both;
 }
 
 .rh-work-app-dropdown-scroll {
@@ -1284,13 +1298,13 @@
 }
 
 @keyframes xlrh-rh-dropdown-in {
-    from { opacity: 0; transform: translateY(-4px); }
+    from { opacity: 0; transform: translateY(-5px); }
     to { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes xlrh-rh-dropdown-out {
     from { opacity: 1; transform: translateY(0); }
-    to { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 0; transform: translateY(-5px); }
 }
 
 @keyframes xlrh-rh-spin {

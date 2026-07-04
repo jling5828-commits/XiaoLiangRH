@@ -15,7 +15,6 @@ function hexToRgb(hex) {
 
 import {
     appendMissingRhBuiltinApps,
-    applyDefaultRhAppBundle,
     computeAddOrUpdate,
     computeRemove,
     createRhAppBundle,
@@ -288,18 +287,14 @@ function RhTopBar({
                         <div className="xl-popup-icon rh-help-icon">?</div>
                         <div className="xl-popup-title">使用说明</div>
                         <div className="xl-popup-body rh-help-body">
-                            <p className="rh-help-intro">小梁RH用于在 Photoshop 内调用 RunningHub AI 应用。选择应用后，插件会自动读取该应用需要的图片和参数，并把生成结果保存到回图缓存，支持自动贴回 PS。</p>
-                            <div className="rh-help-section-title">基础流程</div>
+                            <p className="rh-help-intro">插件可在 Photoshop 内快捷调用 RunningHub AI 应用。</p>
                             <ol className="rh-help-list">
                                 <li>
-                                    <span>在设置中填写 RunningHub API Key。</span>
+                                    <span>在设置点击跳转按钮并填写 RunningHub API Key。</span>
                                     <button type="button" className="rh-help-link" onClick={handleOpenApiKeyUrl}>{RUNNINGHUB_API_KEY_URL}</button>
                                 </li>
-                                <li>在顶栏选择要调用的 AI 应用。</li>
-                                <li>在捕获图像中点击图1获取当前 PS 图像；图2及更多图片按需单独捕获。</li>
-                                <li>在参数设置中按需修改提示词、尺寸、数量等应用参数。</li>
-                                <li>点击开始运行，插件会提交任务并等待 RunningHub 生成结果。</li>
-                                <li>开启自动回传时，完成后会自动贴回当前 PS 文档。</li>
+                                <li>选择或添加需要调用的 AI 应用。</li>
+                                <li>点击捕获图像，调整参数设置，等待 2~3 分钟回图。</li>
                             </ol>
                         </div>
                         <div className="xl-popup-actions rh-help-actions">
@@ -538,7 +533,7 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
             <div className={`rh-app-select-trigger-wrap ${isVisible ? "open" : ""} ${disabled ? "is-disabled" : ""}`} ref={containerRef}>
                 <div className="rh-app-select-trigger" onClick={() => !disabled && (isOpen ? setIsClosing(true) : setIsOpen(true))}>
                     <span className="rh-app-select-value">{display}</span>
-                    <span className="rh-app-select-caret">▼</span>
+                    <span className="rh-app-select-caret" />
                 </div>
                 {isVisible && typeof document !== "undefined" && document.body && ReactDOM.createPortal(
                     <div className="rh-app-select-dropdown-portal">{dropdownContent}</div>,
@@ -1142,7 +1137,7 @@ export function RunninghubShell({ isActiveProduct = true }) {
         loadFontSize();
         const validSavedApps = Array.isArray(savedApps) ? savedApps : [];
         const shouldApplyDefaultBundle = !localStorage.getItem(RH_DEFAULT_APP_BUNDLE_APPLIED_KEY);
-        const nextApps = shouldApplyDefaultBundle ? applyDefaultRhAppBundle(validSavedApps) : mergeMissingRhBuiltinApps(validSavedApps);
+        const nextApps = mergeMissingRhBuiltinApps(validSavedApps);
         if (shouldApplyDefaultBundle) {
             localStorage.setItem(RH_DEFAULT_APP_BUNDLE_APPLIED_KEY, "1");
         }

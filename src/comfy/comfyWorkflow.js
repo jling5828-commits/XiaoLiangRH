@@ -731,11 +731,15 @@ function bypassInputLink(node, sourceSlot, links) {
     return match?.link == null ? null : links.get(String(match.link));
 }
 
+function isCanvasRerouteNode(node) {
+    return /^Reroute\b/i.test(cleanText(node?.type || node?.class_type));
+}
+
 function resolveCanvasSource(sourceId, sourceSlot, canvasMap, links, seen = new Set()) {
     const id = String(sourceId);
     const node = canvasMap.get(id);
     if (!node || seen.has(id)) return { sourceId, sourceSlot };
-    const isReroute = cleanText(node?.type) === "Reroute";
+    const isReroute = isCanvasRerouteNode(node);
     const isBypassed = !isReroute && !canvasNodeActive(node) && Number(node?.mode) === 4;
     if (!isReroute && !isBypassed) return { sourceId, sourceSlot };
     seen.add(id);
@@ -763,14 +767,12 @@ function isPureWidgetSourceNode(node, canvasMap, links) {
 function buildPromptFromCanvas(parsed, objectInfo) {
     const canvasMap = canvasNodesById(parsed);
     if (!canvasMap.size) return null;
-    if (!objectInfo || Object.keys(objectInfo).length === 0) {
-        throw new Error("普通 Comfy workflow JSON 需要先读取 Comfy 云端节点后才能提交。");
-    }
     const links = canvasLinksById(parsed);
     const prompt = {};
     for (const [nodeId, canvasNode] of canvasMap.entries()) {
         const classType = cleanText(canvasNode?.type || canvasNode?.class_type);
-        if (!canvasNodeActive(canvasNode) || !classType || !objectInfo?.[classType]) continue;
+        if (!canvasNodeActive(canvasNode) || !classType) continue;
+        if (isCanvasRerouteNode(canvasNode)) continue;
         if (isPureWidgetSourceNode(canvasNode, canvasMap, links)) continue;
         const promptNode = { class_type: classType, inputs: {}, _meta: { title: canvasTitleForPrompt(canvasNode) || classType } };
         for (const input of Array.isArray(canvasNode.inputs) ? canvasNode.inputs : []) {
@@ -811,6 +813,37 @@ function findApiPrompt(parsed) {
               : isApiPromptObject(parsed)
                 ? parsed
                 : null;
+}
+
+function addComfyClassType(set, value) {
+    const text = cleanText(value);
+    if (text && !/^Reroute\b/i.test(text)) set.add(text);
+}
+
+function collectComfyClassTypes(value, set, depth = 0) {
+    if (!value || depth > 8) return;
+    if (Array.isArray(value)) {
+        value.forEach((item) => collectComfyClassTypes(item, set, depth + 1));
+        return;
+    }
+    const obj = objectOrNull(value);
+    if (!obj) return;
+    if (isApiPromptObject(obj)) {
+        Object.values(obj).forEach((node) => addComfyClassType(set, objectOrNull(node)?.class_type));
+    }
+    const nodes = obj.nodes;
+    const nodeList = Array.isArray(nodes) ? nodes : objectOrNull(nodes) ? Object.values(nodes) : [];
+    nodeList.forEach((node) => addComfyClassType(set, objectOrNull(node)?.class_type || objectOrNull(node)?.type));
+    for (const child of Object.values(obj)) {
+        if (child !== nodes) collectComfyClassTypes(child, set, depth + 1);
+    }
+}
+
+export function extractComfyWorkflowClassTypes(raw) {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const classTypes = new Set();
+    collectComfyClassTypes(parsed, classTypes);
+    return Array.from(classTypes);
 }
 
 function hasComfyControlValues(fieldValues = {}) {
