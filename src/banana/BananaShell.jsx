@@ -837,6 +837,7 @@ function BananaHome({ state, actions }) {
 
 function BananaAccountSettings({ state, actions }) {
     const isAji = state.provider === AJI;
+    const [expandedContactQq, setExpandedContactQq] = useState(null);
     const stopNestedButtonEvent = useCallback((event) => {
         event?.stopPropagation?.();
     }, []);
@@ -847,15 +848,20 @@ function BananaAccountSettings({ state, actions }) {
         const opened = await safeOpenExternal(item.keyUrl, { pushStatus: actions.pushStatus });
         if (opened && typeof actions.pushStatus === "function") actions.pushStatus(`已打开 ${item.label} API Key 页面`, 3000);
     }, [actions.pushStatus]);
-    const handleContactQq = useCallback(async (event, item) => {
+    const handleContactQq = useCallback((event, item) => {
         event?.preventDefault?.();
         event?.stopPropagation?.();
         if (!item?.contactQq) return;
+        setExpandedContactQq((current) => current === item.contactQq ? null : item.contactQq);
+    }, []);
+    const handleCopyContactQq = useCallback(async (event, qq) => {
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
         try {
-            await navigator.clipboard.writeText(item.contactQq);
-            actions.pushStatus?.(`已复制 AJI 联系 QQ：${item.contactQq}`, 3000);
+            await navigator.clipboard.writeText(qq);
+            actions.pushStatus?.(`已复制 AJI 联系 QQ：${qq}`, 3000);
         } catch (error) {
-            actions.pushStatus?.(`AJI 联系 QQ：${item.contactQq}`, 5000);
+            actions.pushStatus?.(`AJI 联系 QQ：${qq}`, 5000);
         }
     }, [actions.pushStatus]);
     const providers = [
@@ -926,6 +932,11 @@ function BananaAccountSettings({ state, actions }) {
                             {active && <span className="rh-key-field-badge">当前使用</span>}
                         </div>
                         <RhSecureKeyField value={item.value} onValueChange={item.setValue} placeholder={item.placeholder} />
+                        {item.contactQq && expandedContactQq === item.contactQq && <div className="banana-contact-qq-panel" onClick={stopNestedButtonEvent}>
+                            <span className="banana-contact-qq-label">联系 QQ</span>
+                            <button type="button" className="banana-contact-qq-number" onClick={(event) => handleCopyContactQq(event, item.contactQq)}>{item.contactQq}</button>
+                            <span className="banana-contact-qq-hint">点击号码复制</span>
+                        </div>}
                         <div className="banana-fixed-route">固定地址：{item.route}</div>
                     </div>;
                 })}

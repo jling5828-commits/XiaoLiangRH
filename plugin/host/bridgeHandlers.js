@@ -35,6 +35,11 @@ import {
 } from "./xiaoliangRhHostFileTools.js";
 import { openNativeFolderInHost } from "./xiaoliangRhHostRuntimeTools.js";
 import { XLRH_STORAGE_METHODS, handleXlrhStorageBridgeMethod } from "./xiaoliangRhStorageBridgeHost.js";
+import {
+    normalizeXlrhBridgeRequest,
+    serializeXlrhBridgeError,
+    createXlrhBridgeReply,
+} from "./xiaoliangRhBridgeEnvelope.js";
 const storage = require("uxp").storage;
 const fs = storage.localFileSystem;
 const formats = storage.formats;
@@ -1610,10 +1615,10 @@ export function setupBridge(webviewEl) {
     const sendToWebview = (msg) => xiaoliangRhBridgePostToMainApp(msg);
 
     const handleMessage = async (e) => {
-        const data = e.data;
-        if (!data || typeof data !== "object" || !data.id || !data.method) return;
+        const request = normalizeXlrhBridgeRequest(e.data);
+        if (!request) return;
 
-        const { id, method, args = [] } = data;
+        const { id, method, args } = request;
         let result, error;
 
         try {
@@ -2705,16 +2710,10 @@ export function setupBridge(webviewEl) {
                     throw new Error("Unknown bridge method: " + method);
             }
         } catch (err) {
-            error = {
-                message: err?.message || String(err),
-                code: err?.code,
-                status: err?.status,
-                rawBody: err?.rawBody,
-                originalMessage: err?.originalMessage,
-            };
+            error = serializeXlrhBridgeError(err);
         }
 
-        sendToWebview(error ? { id, error } : { id, result });
+        sendToWebview(createXlrhBridgeReply({ id, result, error }));
     };
 
     if (!_xiaoliangRhBridgeStoredHandleMessage) {

@@ -624,6 +624,35 @@ body.xlrh-dropdown-focus-active :is(
     white-space: nowrap;
 }
 
+.banana-contact-qq-panel {
+    display: grid;
+    justify-items: center;
+    gap: 4px;
+    margin: 8px 0 2px;
+    padding: 9px 8px;
+    border: 1px solid rgba(255, 190, 104, 0.28);
+    border-radius: 7px;
+    background: rgba(255, 190, 104, 0.1);
+}
+
+.banana-contact-qq-label,
+.banana-contact-qq-hint {
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.66);
+}
+
+.banana-contact-qq-number {
+    border: 0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.95);
+    font: inherit;
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: 0;
+    line-height: 1.15;
+    cursor: pointer;
+}
+
 .rh-task-platform-badge--banana {
     color: #d8f26a;
     border-color: rgba(216, 242, 106, 0.4);
