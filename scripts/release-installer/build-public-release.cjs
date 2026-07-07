@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 const { execFileSync } = require("child_process");
-const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -18,12 +17,18 @@ function run(file, argsList, options = {}) {
     execFileSync(file, argsList, { cwd: options.cwd || root, stdio: "inherit" });
 }
 
-function hash(file) {
-    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-}
-
-function writeHash(file) {
-    fs.writeFileSync(file + ".sha256", hash(file) + "  " + path.basename(file) + "\n", "utf8");
+function writePackageInstallNotes({ zipDir, ccxDir, exeDir }) {
+    fs.writeFileSync(path.join(exeDir, "关掉win自带杀毒双击安装.txt"), "", "utf8");
+    fs.writeFileSync(
+        path.join(zipDir, "安装说明.txt"),
+        "解压zip，复制XiaoLiangRH文件夹到你本机的ps安装路径：Adobe Photoshop 2026\\Plug-ins。找不到可以右键桌面ps打开当前文件夹找到Plug-ins目录。右击一次没到ps目录就在当前打开的目录再找一次ps快捷方式继续右击。\n",
+        "utf8"
+    );
+    fs.writeFileSync(
+        path.join(ccxDir, "使用说明.txt"),
+        "需要下载adobe creative cloud官方软件，下载UXP Developer Tools这个adobe插件调试软件，以后双击ccx后缀的文件就能自动安装。\n",
+        "utf8"
+    );
 }
 
 function psQuote(value) {
@@ -390,12 +395,12 @@ function buildInstaller({ stageDir, releaseDir, version, installer }) {
     const iscc = findInnoCompiler();
     if (!iscc) {
         console.log("installer: skipped, Inno Setup ISCC.exe not found");
-        console.log("installer script: " + innoScript);
+        fs.rmSync(innoScript, { force: true });
         return false;
     }
     run(iscc, [innoScript], { cwd: releaseDir });
     if (!fs.existsSync(installer)) throw new Error("Inno Setup did not create installer");
-    writeHash(installer);
+    fs.rmSync(innoScript, { force: true });
     return true;
 }
 
@@ -417,6 +422,7 @@ function packageVariant(variant, version) {
     console.log("basic shield: removed copied host source; using production bundle without strong obfuscation");
 
     for (const dir of [zipDir, ccxDir, exeDir]) fs.mkdirSync(dir, { recursive: true });
+    writePackageInstallNotes({ zipDir, ccxDir, exeDir });
     for (const file of [zip, ccx, zip + ".sha256", ccx + ".sha256", installer, installer + ".sha256"]) {
         fs.rmSync(file, { force: true });
     }
@@ -424,8 +430,6 @@ function packageVariant(variant, version) {
     createZipFromDir(stageDir, ccx);
     assertPackageShape(zip, variant);
     assertPackageShape(ccx, variant);
-    writeHash(zip);
-    writeHash(ccx);
     const hasInstaller = buildInstaller({ stageDir, releaseDir: exeDir, version, installer });
 
     console.log("release: " + releaseDir);

@@ -257,7 +257,7 @@ function addPromptHistoryItem(list, prompt) {
 
 function promptHistoryLabel(prompt) {
     const text = String(prompt || "").replace(/\s+/g, " ").trim();
-    return text.length > 22 ? `${text.slice(0, 22)}...` : text;
+    return text.length > 56 ? `${text.slice(0, 56)}...` : text;
 }
 
 async function getBananaPresetFolder() {
@@ -417,7 +417,7 @@ function bananaPromptMenuStyle(anchor) {
     const rect = anchor.getBoundingClientRect();
     const margin = 8;
     const gap = 6;
-    const width = Math.min(260, Math.max(210, rect.width + 188));
+    const width = Math.min(360, Math.max(260, rect.width + 288));
     const below = window.innerHeight - rect.bottom - margin - gap;
     const above = rect.top - margin - gap;
     const openUp = below < 170 && above > below;

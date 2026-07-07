@@ -498,7 +498,7 @@ body.xlrh-dropdown-focus-active :is(
 
 .banana-prompt-history-item {
     grid-template-columns: minmax(0, 1fr);
-    min-width: calc(100% + 84px);
+    min-width: calc(100% + 240px);
 }
 
 .banana-prompt-preset-select,

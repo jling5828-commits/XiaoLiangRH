@@ -58,7 +58,7 @@ export const IconExternalLink = () => (
 const API_KEY_MODES = [
     {
         id: "consumer",
-        label: "消费级-会员 ( 扣RH币 )",
+        label: "消费级-会员（扣RH币，不能并发）",
         switchLabel: "消费级-会员",
         placeholder: "填写消费级/会员 API Key",
         keyUrl: "https://www.runninghub.cn/enterprise-api/consumerApi",
