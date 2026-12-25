@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./plugin/icons/eye.png" alt="小梁RH Logo" width="112" height="112" />
+<img src="./plugin/icons/eye.png" alt="小梁RH Logo" width="96" height="96" />
 
 # 小梁RH · XiaoLiangRH
 
@@ -12,6 +12,11 @@
 ![Version](https://img.shields.io/badge/Version-v2.4.9-f59e0b?style=flat-square)
 ![Photoshop](https://img.shields.io/badge/Photoshop-25.0%2B%20(UXP)-31a8ff?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4?style=flat-square)
+![Tests](https://img.shields.io/badge/Automated%20Tests-42%20Passed-10b981?style=flat-square)
+
+<br />
+
+<img src="./assets/github-social-preview.png" alt="小梁RH Social Preview" width="820" />
 
 </div>
 
@@ -20,6 +25,7 @@
 ## 目录
 
 - [核心亮点](#核心亮点)
+- [界面与工作台预览](#界面与工作台预览)
 - [四大工作台详解](#四大工作台详解)
   - [1. RunningHub 工作台](#1-runninghub-工作台)
   - [2. Banana 多供应商生图工作台](#2-banana-多供应商生图工作台)
@@ -28,7 +34,8 @@
 - [Photoshop 深度集成](#photoshop-深度集成)
 - [个性化外观与交互](#个性化外观与交互)
 - [系统要求与安装指南](#系统要求与安装指南)
-- [快速上手](#快速上手)
+- [快速上手与实用技巧](#快速上手与实用技巧)
+- [项目目录亮点](#项目目录亮点)
 - [常见问题](#常见问题)
 - [v2.4.9 更新摘要](#v249-更新摘要)
 
@@ -43,6 +50,20 @@
 | **并发与批处理** | 支持多任务并发队列、单批张数调节（×1～×8）、快捷连跑（×3 / ×6 / ×9）与提前截断回图 |
 | **跨板块实时胶片流** | 四大工作台共享底部胶片流与明细队列，支持预览大图、一键重试贴回、复制报错与自定义完成语音 |
 | **高度可定制外观** | 支持暗色 / 亮色主题、自定义背景图、毛玻璃透明度与模糊度微调，以及主题渐变与文字颜色自定义 |
+
+---
+
+## 界面与工作台预览
+
+> 截图占位已按模块预留：将对应界面截图放入 `assets/screenshots/` 目录并替换为图片引用即可在 GitHub 主页直接展示。
+
+| RunningHub 工作台 | Banana 多供应商工作台 |
+| :---: | :---: |
+| *待补充截图：`assets/screenshots/runninghub.png`*<br />双 Key 切换 · 三项余额顶栏 · 动态工作流表单 | *待补充截图：`assets/screenshots/banana.png`*<br />多线路模型与单价 · AI 提示词润色 · 11 套修图预设 |
+
+| ComfyUI & ForgeUI 工作台 | 实时胶片流与毛玻璃外观 |
+| :---: | :---: |
+| *待补充截图：`assets/screenshots/local-engines.png`*<br />单批 ×1～×8 + 连跑 ×3/×6/×9 · 紧凑单行滑块 | *待补充截图：`assets/screenshots/filmstrip-theme.png`*<br />四板块共享底部胶片流 · 暗亮双主题与默认毛玻璃 |
 
 ---
 
@@ -115,14 +136,65 @@
 
 ---
 
-## 快速上手
+## 快速上手与实用技巧
+
+### 四步完成一次修图 / 生图
 
 1. **打开插件**：在 Photoshop 中打开需要处理的图片，通过「增效工具 → 小梁RH」唤出面板。
 2. **配置接口**：
    - 使用 **RunningHub / Banana**：点击右上角设置图标，填入对应 API Key 并刷新应用或模型列表。
    - 使用 **ComfyUI / ForgeUI**：确保本地或云端服务已启动，在设置页填入服务地址并连接。
-3. **捕获画面**：在面板左侧点击捕图区域（可整图或先用选区框选局部），调整提示词或参数。
-4. **开始生成**：点击「立即运行 / 立即生成」，可在底部胶片流实时查看进度；完成后图片自动贴回 Photoshop 画布。
+3. **捕获画面**：在面板左侧点击捕图区域（支持整画布、当前选区、当前图层），调整提示词或参数。
+4. **开始生成**：点击「立即运行 / 立即生成」，可在底部胶片流实时查看进度；完成后图片自动贴回 Photoshop 原文档与原选区位置。
+
+### 日常高效使用技巧
+
+- **批量抽卡与连跑**：ComfyUI 与 ForgeUI 均统一提供「单批张数 ×1～×8」和「快捷连跑 ×3 / ×6 / ×9」；ForgeUI 在固定正数种子下多批生成会自动递增种子，不会反复出同一张图。
+- **并发与提前收图**：RunningHub 支持最高 8 路并发；Banana 并发出图时若前几张已满意，可直接点击提前截断，保留已生成结果并自动贴回。
+- **跨文档作业不串位**：提交任务后会锁定当时的目标文档与选区边界，生成等待期间可以放心切到别的文档修图，出图后仍会准确贴回原文档。
+- **高色深与非 72 DPI 文档**：原生兼容 8 / 16 / 32 位图像及各类印刷分辨率，无需手动降位或改分辨率即可对齐贴回。
+- **个性化提示音与缓存清理**：可在「设置 → 交互缓存」一键打开本地语音目录替换提示音，并随时查看或清理历史返图缓存。
+
+---
+
+## 项目目录亮点
+
+项目采用「UXP 宿主桥接 + WebView 前端工作台 + 自动化自检构建」的清晰分层结构：
+
+```text
+小梁RH/
+├── src/                      # 插件前端源码（React + Architecture 3 卡片体系）
+│   ├── runninghub/           # RunningHub 工作台、节点解析与双 Key 逻辑
+│   ├── banana/               # Banana 多供应商聚合、模型价格与 AI 提示词润色
+│   ├── comfy/                # ComfyUI 工作流发现、V3 参数解析与批量调度
+│   ├── forge/                # ForgeUI 预设、单行滑块与智能种子控制
+│   ├── bridge/               # Photoshop UXP 宿主通信桥接与截图/贴回封装
+│   ├── components/           # 通用卡片、底部实时胶片流、灯箱预览与主题弹窗
+│   ├── controllers/          # 跨板块任务队列、生命周期与异常恢复控制
+│   └── stores/               # 全局状态、设置持久化与主题配置
+├── plugin/                   # UXP 插件清单与静态资源
+│   ├── manifest.json         # Photoshop UXP 权限与面板配置（v2.4.9）
+│   ├── host/                 # Photoshop 原生 UXP 宿主执行层（截取/贴回/蒙版）
+│   ├── banana_presets/       # Banana 内置 11 套修图预设
+│   ├── forge_presets/        # ForgeUI 内置 15 套修图预设
+│   ├── prompt_guides/        # AI 提示词润色规范文档
+│   ├── icons/                # 黄色眼睛图标与插件面板图标
+│   └── voices/               # 默认成功 / 失败语音提示素材
+├── scripts/                  # 工程化脚本与 42 项自动化回归测试
+│   ├── xlrhBuild.cjs         # 构建与产物自检入口
+│   ├── pluginSelfCheck.cjs   # 插件结构、清单与核心回归静态校验
+│   ├── sync-ps-plugin.cjs    # 一键同步开发产物到本机 Photoshop Plug-ins 目录
+│   └── *.test.cjs            # 覆盖四大工作台、桥接竞态与贴回对齐的自动化测试
+└── assets/                   # 仓库展示素材（Social Preview 封面图与截图目录）
+```
+
+### 本地开发常用命令
+
+```bash
+npm run check:plugin   # 执行插件完整性与配置自检
+npm run build:prod     # 生产构建并校验 dist 产物
+npm run sync:ps        # 将最新构建同步到本机 Photoshop 插件目录
+```
 
 ---
 
