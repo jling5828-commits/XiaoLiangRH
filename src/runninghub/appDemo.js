@@ -1,6 +1,7 @@
 import { RH_DEFAULT_BASE_URL, RH_PARSE_FALLBACKS, RH_PATH } from "./constants.js";
 import { rhGetJsonResult, rhJoinUrl, rhPostJsonResult } from "./http.js";
 import { normalizeTaskEnvelope } from "./envelope.js";
+import { normalizeRhBaseUrl } from "./rhBaseUrl.js";
 
 const APP_SCHEMA_CACHE = new Map();
 const APP_SCHEMA_PENDING = new Map();
@@ -86,8 +87,10 @@ function readIdFromUrlLike(value) {
             }
         }
         const segments = url.pathname.split("/").map((item) => item.trim()).filter(Boolean);
-        for (let i = 0; i < segments.length - 1; i++) {
-            if (APP_ID_PATH_HINTS.has(segments[i].toLowerCase())) return segments[i + 1];
+        for (let i = segments.length - 2; i >= 0; i--) {
+            if (APP_ID_PATH_HINTS.has(segments[i].toLowerCase()) && !APP_ID_PATH_HINTS.has(segments[i + 1].toLowerCase())) {
+                return segments[i + 1];
+            }
         }
         return segments.length ? segments[segments.length - 1] : "";
     } catch {
@@ -116,12 +119,13 @@ export function webappIdToCanonicalString(raw) {
     return Number.isFinite(numeric) && numeric > 0 ? String(Math.trunc(numeric)) : id;
 }
 
-function cacheKey(apiKey, appId) {
-    return `${textOf(apiKey)}\n${textOf(appId)}`;
+function cacheKey(baseUrl, apiKey, appId) {
+    return `${textOf(baseUrl)}\n${textOf(apiKey)}\n${textOf(appId)}`;
 }
 
 function apiRoot(baseUrl) {
-    return textOf(baseUrl).replace(/\/+$/, "") || RH_DEFAULT_BASE_URL;
+    const raw = textOf(baseUrl);
+    return raw ? normalizeRhBaseUrl(raw) : RH_DEFAULT_BASE_URL;
 }
 
 function withQuery(baseUrl, endpoint, params) {
@@ -375,10 +379,11 @@ export async function fetchAiAppInputs(baseUrl, apiKey, webappId, opts = {}) {
     const root = apiRoot(baseUrl);
     const key = textOf(apiKey);
     const appId = normalizeRhAppId(webappId);
+    if (!root) throw new Error("RunningHub 地址必须是官方 HTTPS 根地址");
     if (!key) throw new Error("未配置 API Key");
     if (!appId) throw new Error("webappId 无效");
 
-    const id = cacheKey(key, appId);
+    const id = cacheKey(root, key, appId);
     if (!opts.skipCache) {
         const cached = APP_SCHEMA_CACHE.get(id);
         if (cached) return publicAppPayload(appId, cached);
@@ -398,10 +403,11 @@ export async function fetchAiAppInputs(baseUrl, apiKey, webappId, opts = {}) {
     }
 }
 
-export function clearRhAppCache(apiKey, webappId) {
+export function clearRhAppCache(apiKey, webappId, baseUrl = RH_DEFAULT_BASE_URL) {
     const key = textOf(apiKey);
     const appId = normalizeRhAppId(webappId);
-    if (key && appId) APP_SCHEMA_CACHE.delete(cacheKey(key, appId));
+    const root = apiRoot(baseUrl);
+    if (key && appId && root) APP_SCHEMA_CACHE.delete(cacheKey(root, key, appId));
 }
 
 export function clearAllRhAppCache() {

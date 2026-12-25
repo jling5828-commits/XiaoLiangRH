@@ -58,17 +58,34 @@ export const IconExternalLink = () => (
 const API_KEY_MODES = [
     {
         id: "consumer",
-        label: "消费级-会员（扣RH币，不能并发）",
+        label: "消费级-会员（扣RH币/积分，低并发）",
         switchLabel: "消费级-会员",
         placeholder: "填写消费级/会员 API Key",
-        keyUrl: "https://www.runninghub.cn/enterprise-api/consumerApi",
     },
     {
         id: "enterprise",
-        label: "企业级-共享 ( 扣余额 )",
+        label: "企业级-共享（扣积分/余额，高并发）",
         switchLabel: "企业级-共享",
         placeholder: "填写企业级/共享 API Key",
-        keyUrl: "https://www.runninghub.cn/enterprise-api/sharedApi",
+    },
+];
+
+const API_KEY_SITES = [
+    {
+        id: "cn",
+        label: "国内站",
+        keyUrls: {
+            consumer: "https://www.runninghub.cn/enterprise-api/consumerApi",
+            enterprise: "https://www.runninghub.cn/enterprise-api/sharedApi",
+        },
+    },
+    {
+        id: "ai",
+        label: "国际站",
+        keyUrls: {
+            consumer: "https://www.runninghub.ai/enterprise-api/consumerApi",
+            enterprise: "https://www.runninghub.ai/enterprise-api/sharedApi",
+        },
     },
 ];
 
@@ -129,12 +146,19 @@ export function RhSecureKeyField({ value, onValueChange, placeholder }) {
 export function RhApiKeySettingsBlock({
     apiKeys,
     apiKeyMode,
+    apiKeySite,
     setApiKeyForMode,
     setApiKeyMode,
+    setApiKeySite,
     pushStatus,
 }) {
     const selectedMode = apiKeyMode === "consumer" ? "consumer" : "enterprise";
+    const selectedSite = apiKeySite === "ai" ? "ai" : "cn";
     const keys = apiKeys && typeof apiKeys === "object" ? apiKeys : {};
+    const selectedSiteConfig = API_KEY_SITES.find((item) => item.id === selectedSite) || API_KEY_SITES[0];
+    const siteKeys = keys[selectedSite] && typeof keys[selectedSite] === "object"
+        ? keys[selectedSite]
+        : (selectedSite === "cn" ? keys : {});
 
     const handleOpenKeyPage = useCallback(async (event, item) => {
         event?.preventDefault?.();
@@ -156,6 +180,20 @@ export function RhApiKeySettingsBlock({
             <div className="rh-config-row1">
                 <label className="rh-config-label">API Key</label>
             </div>
+            <div className="rh-key-mode-switch rh-key-site-switch" role="tablist" aria-label="API Key 站点切换">
+                {API_KEY_SITES.map((item) => (
+                    <button
+                        key={item.id}
+                        type="button"
+                        className={`rh-key-mode-btn ${selectedSite === item.id ? "is-active" : ""}`}
+                        onClick={() => setApiKeySite(item.id)}
+                        role="tab"
+                        aria-selected={selectedSite === item.id}
+                    >
+                        {item.label}
+                    </button>
+                ))}
+            </div>
             <div className="rh-key-mode-switch" role="tablist" aria-label="API Key 切换">
                 {API_KEY_MODES.map((item) => (
                     <button
@@ -174,7 +212,7 @@ export function RhApiKeySettingsBlock({
                 <div className="rh-key-field-list">
                     {API_KEY_MODES.map((item) => (
                         <div
-                            key={item.id}
+                            key={`${selectedSite}:${item.id}`}
                             className={`rh-key-field-card ${selectedMode === item.id ? "is-active" : ""}`}
                             onClick={() => setApiKeyMode(item.id)}
                         >
@@ -187,9 +225,9 @@ export function RhApiKeySettingsBlock({
                                         onPointerDown={stopNestedButtonEvent}
                                         onMouseDown={stopNestedButtonEvent}
                                         onTouchStart={stopNestedButtonEvent}
-                                        onClick={(event) => handleOpenKeyPage(event, item)}
-                                        title={`打开${item.switchLabel} API Key 页面`}
-                                        aria-label={`打开${item.switchLabel} API Key 页面`}
+                                        onClick={(event) => handleOpenKeyPage(event, { ...item, keyUrl: selectedSiteConfig.keyUrls[item.id] })}
+                                        title={`打开${selectedSiteConfig.label}${item.switchLabel} API Key 页面`}
+                                        aria-label={`打开${selectedSiteConfig.label}${item.switchLabel} API Key 页面`}
                                     >
                                         <span className="rh-key-field-link-text">跳转</span>
                                         <IconExternalLink />
@@ -198,9 +236,9 @@ export function RhApiKeySettingsBlock({
                                 {selectedMode === item.id && <span className="rh-key-field-badge">当前使用</span>}
                             </div>
                             <RhSecureKeyField
-                                value={String(keys[item.id] || "").trim()}
-                                onValueChange={(key) => setApiKeyForMode(item.id, key)}
-                                placeholder={item.placeholder}
+                                value={String(siteKeys[item.id] || "").trim()}
+                                onValueChange={(key) => setApiKeyForMode(item.id, key, selectedSite)}
+                                placeholder={`${selectedSiteConfig.label}：${item.placeholder}`}
                             />
                         </div>
                     ))}

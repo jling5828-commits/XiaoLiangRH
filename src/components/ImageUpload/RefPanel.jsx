@@ -82,11 +82,9 @@ const RefPanel = ({
     const summary = useMemo(() => refPanelSummary(refEnabled, refPreviews), [refEnabled, refPreviews]);
 
     const togglePanel = () => {
-        setCollapsed((value) => {
-            const next = !value;
-            pushStatus(next ? "参考图面板：已折叠" : "参考图面板：已展开");
-            return next;
-        });
+        const next = !collapsed;
+        setCollapsed(next);
+        pushStatus(next ? "参考图面板：已折叠" : "参考图面板：已展开");
     };
 
     const slotState = { refEnabled, refPreviews, refModes, refErrors, isLoading, loadingTarget };

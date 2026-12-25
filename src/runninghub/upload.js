@@ -71,6 +71,7 @@ function makeUploadInput(baseUrl, apiKey, fileBase64, fileName, mimeType, opts =
         fileName: cleanText(fileName) || "image.png",
         mimeType: cleanText(mimeType) || "image/png",
         timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
         uploadSessionId,
     };
 }
@@ -101,15 +102,78 @@ async function uploadWithHost(input) {
     throw uploadError(result, "上传失败");
 }
 
+const NON_FALLBACK_CODES = new Set(["RH_REQUEST_TIMEOUT", "RH_UPLOAD_TIMEOUT", "RH_REQUEST_CANCELLED"]);
+const NON_FALLBACK_STATUS = new Set([400, 401, 403, 404, 408, 413, 422, 429]);
+const NON_FALLBACK_RH_CODES = new Set([801, 802, 806, 808, 809, 811, 812, 1002, 1008, 1013, 1014]);
+
+function shouldFallbackToProxy(error) {
+    if (!error) return false;
+    if (error.name === "AbortError") return false;
+    const codeText = cleanText(error.code);
+    if (NON_FALLBACK_CODES.has(codeText)) return false;
+    const numCode = Number(error.code);
+    if (Number.isFinite(numCode) && numCode !== 0) {
+        if (NON_FALLBACK_RH_CODES.has(numCode)) return false;
+        return false;
+    }
+    const status = Number(error.status);
+    if (Number.isFinite(status) && status > 0) {
+        if (NON_FALLBACK_STATUS.has(status)) return false;
+        return false;
+    }
+    const msg = cleanText(error.message || error.originalMessage);
+    if (/uploadSession|会话.*过期|无效或已过期|超时|timeout|已取消|cancelled|aborted|parameters incomplete|参数缺失|未返回 fileName/i.test(msg)) {
+        return false;
+    }
+    return true;
+}
+
+function withTimeout(promise, timeoutMs) {
+    const ms = Number(timeoutMs);
+    if (!Number.isFinite(ms) || ms <= 0) return promise;
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            const err = new Error(`上传超时（${Math.round(ms / 1000)}秒）`);
+            err.code = "RH_UPLOAD_TIMEOUT";
+            reject(err);
+        }, Math.max(1000, ms));
+        Promise.resolve(promise).then(
+            (val) => {
+                clearTimeout(timer);
+                resolve(val);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
+}
+
 async function uploadWithProxy(input) {
     const url = rhJoinUrl(input.baseUrl, RH_PATH.UPLOAD_BINARY);
     const headers = uploadHeaders(input.apiKey);
-    const response = input.uploadSessionId
-        ? await fetchProxyFormDataFromUploadSession(url, {}, input.uploadSessionId, input.fileName, input.mimeType, headers, "file")
-        : await hostFetchFormData(url, {}, input.fileBase64, input.fileName, input.mimeType, headers);
+    const requestPromise = input.uploadSessionId
+        ? fetchProxyFormDataFromUploadSession(url, {}, input.uploadSessionId, input.fileName, input.mimeType, headers, "file", input.timeoutMs)
+        : hostFetchFormData(url, {}, input.fileBase64, input.fileName, input.mimeType, headers, "file", input.timeoutMs, input.signal);
+    const response = await withTimeout(requestPromise, input.timeoutMs);
 
     if (!response?.ok) {
-        throw uploadError({ status: response?.status, message: response?.statusText || "" }, "上传失败");
+        let parsed = null;
+        try {
+            parsed = response?.body ? JSON.parse(response.body) : null;
+        } catch {
+            parsed = null;
+        }
+        throw uploadError(
+            {
+                status: response?.status,
+                code: parsed && typeof parsed === "object" && parsed.code != null ? parsed.code : undefined,
+                message: cleanText(parsed?.msg || parsed?.message) || response?.statusText || "",
+                rawBody: response?.body ? String(response.body).slice(0, 300) : undefined,
+            },
+            "上传失败"
+        );
     }
 
     const envelope = normalizeTaskEnvelope(parseUploadJson(response.body));
@@ -120,10 +184,13 @@ async function uploadWithProxy(input) {
 }
 
 export async function rhUploadBinary(baseUrl, apiKey, fileBase64, fileName, mimeType = "image/png", opts = {}) {
+    if (opts.signal?.aborted) throw Object.assign(new Error("已取消"), { name: "AbortError" });
     const input = makeUploadInput(baseUrl, apiKey, fileBase64, fileName, mimeType, opts);
     try {
         return await uploadWithHost(input);
-    } catch {
+    } catch (error) {
+        if (opts.signal?.aborted) throw Object.assign(new Error("已取消"), { name: "AbortError" });
+        if (!shouldFallbackToProxy(error)) throw error;
         return uploadWithProxy(input);
     }
 }

@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { isInWebView, storage as bridgeStorage } from "../../bridge/uxpBridge.js";
 import { clearResultImageCache } from "../../utils/imageSaver.js";
 import {
     RESULT_FOLDER_STORAGE_CHANGED,
+    RESULT_WORKBENCH_RUNNINGHUB,
     clearOverrideResultFolderToken,
     getEffectiveResultFolderToken,
+    getGlobalResultFolderToken,
     hasWorkbenchFolderOverride,
     setOverrideResultFolderToken,
+    setWorkbenchFolderOptOut,
 } from "../../utils/resultFolderTokens.js";
 import {
     PLACE_EDGE_FEATHER_CHANGED,
@@ -27,6 +31,7 @@ import {
     normalizeRhUploadImageFormat,
 } from "../../runninghub/ui/xlrhRhWorkPanelLogic.js";
 import { SettingsCard } from "./SettingsCard.jsx";
+import { IconSettingPalette, IconSettingSliders } from "./Arch3SettingsTabs.jsx";
 
 const uxpStorage = require("uxp").storage;
 const uxpShell = require("uxp").shell;
@@ -114,14 +119,18 @@ export function SharedInteractionSettingsContent({
 
     const refreshFolderName = useCallback(async () => {
         const token = getEffectiveResultFolderToken(workbenchId);
-        setHasOverride(hasWorkbenchFolderOverride(workbenchId));
+        setHasOverride(Boolean(token) || hasWorkbenchFolderOverride(workbenchId));
         if (!token) {
             setFolderName("默认 image_cache");
             return;
         }
         try {
             const folder = await uxpFs.getEntryForPersistentToken(token);
-            setFolderName(folder?.name || "已选择回图文件夹");
+            if (!folder) {
+                setFolderName("目录失效，请重新选择");
+                return;
+            }
+            setFolderName(folder.name || "已选择回图文件夹");
         } catch (_) {
             setFolderName("目录失效，请重新选择");
         }
@@ -187,7 +196,11 @@ export function SharedInteractionSettingsContent({
     }, [pushStatus, workbenchId]);
 
     const handleDefaultFolder = useCallback(() => {
-        clearOverrideResultFolderToken(workbenchId);
+        if (workbenchId && workbenchId !== RESULT_WORKBENCH_RUNNINGHUB && getGlobalResultFolderToken()) {
+            setWorkbenchFolderOptOut(workbenchId);
+        } else {
+            clearOverrideResultFolderToken(workbenchId);
+        }
         setHasOverride(false);
         refreshFolderName();
         pushStatus("已切换为默认回图缓存 image_cache", 3000);
@@ -275,24 +288,23 @@ export function SharedInteractionSettingsContent({
                 <div className="rh-interaction-section rh-interaction-section-box">
                     <div className="rh-interaction-row rh-upload-setting-row">
                         <div className="rh-upload-setting-block">
-                            <div className="rh-upload-setting-head">
-                                <label className="rh-interaction-label" htmlFor="rh-upload-longedge-slider">
+                            <div className="rh-upload-setting-inline">
+                                <label className="rh-interaction-label" htmlFor="rh-upload-longedge-slider" title="截图上传前按长边压到指定尺寸">
                                     <span>上传长边</span>
-                                    <span className="rh-interaction-desc">截图上传前按长边压到指定尺寸</span>
                                 </label>
+                                <input
+                                    id="rh-upload-longedge-slider"
+                                    className="rh-upload-setting-slider"
+                                    type="range"
+                                    min="0"
+                                    max={RH_IMAGE_LONG_EDGE_OPTIONS.length - 1}
+                                    step="1"
+                                    value={uploadLongEdgeIndex}
+                                    onChange={(e) => handleUploadLongEdgeIndexChange(e.target.value)}
+                                    aria-label="上传长边"
+                                />
                                 <span className="rh-upload-setting-value">{formatUploadLongEdgeLabel(normalizedUploadLongEdgeMax)}</span>
                             </div>
-                            <input
-                                id="rh-upload-longedge-slider"
-                                className="rh-upload-setting-slider"
-                                type="range"
-                                min="0"
-                                max={RH_IMAGE_LONG_EDGE_OPTIONS.length - 1}
-                                step="1"
-                                value={uploadLongEdgeIndex}
-                                onChange={(e) => handleUploadLongEdgeIndexChange(e.target.value)}
-                                aria-label="上传长边"
-                            />
                             <div className="rh-longedge-marks" aria-hidden="true">
                                 {RH_IMAGE_LONG_EDGE_OPTIONS.map((n) => (
                                     <span key={n} className={`rh-longedge-mark ${n === normalizedUploadLongEdgeMax ? "active" : ""}`}>
@@ -321,69 +333,85 @@ export function SharedInteractionSettingsContent({
                         </div>
                     </div>
                 </div>
+                <div className="rh-interaction-section rh-interaction-section-box arch3-settings-toggle-box">
+                    <div className="arch3-settings-group-title">PS 回图与音效开关</div>
+                    <div className="arch3-settings-toggle-grid">
+                        <div className="arch3-toggle-tile" title={autoReturnOn ? "任务完成后自动贴回 PS" : "关闭后停在任务队列等待手动贴回"}>
+                            <div className="arch3-toggle-tile-text">
+                                <span className="arch3-toggle-tile-name">自动回传</span>
+                                <span className="arch3-toggle-tile-sub">{autoReturnOn ? "完成后自动贴回" : "停队列手动贴回"}</span>
+                            </div>
+                            <label className="rh-toggle">
+                                <input type="checkbox" checked={autoReturnOn} onChange={(e) => handleAutoReturnChange(e.target.checked)} />
+                                <span className="rh-toggle-slider" />
+                            </label>
+                        </div>
+                        <div className="arch3-toggle-tile" title={concurrentGroupOn ? "并发回图放入同一个图层组" : "并发回图逐张贴入"}>
+                            <div className="arch3-toggle-tile-text">
+                                <span className="arch3-toggle-tile-name">并发打组</span>
+                                <span className="arch3-toggle-tile-sub">{concurrentGroupOn ? "放入同一图层组" : "逐张单独贴入"}</span>
+                            </div>
+                            <label className="rh-toggle">
+                                <input type="checkbox" checked={concurrentGroupOn} onChange={(e) => handleConcurrentGroupChange(e.target.checked)} />
+                                <span className="rh-toggle-slider" />
+                            </label>
+                        </div>
+                        <div className="arch3-toggle-tile" title="贴回选区时创建硬边蒙版">
+                            <div className="arch3-toggle-tile-text">
+                                <span className="arch3-toggle-tile-name">回图蒙版</span>
+                                <span className="arch3-toggle-tile-sub">选区创建硬边蒙版</span>
+                            </div>
+                            <label className="rh-toggle">
+                                <input
+                                    type="checkbox"
+                                    checked={placeCreateMaskEnabled}
+                                    onChange={(e) => handlePlaceCreateMaskChange(e.target.checked)}
+                                />
+                                <span className="rh-toggle-slider" />
+                            </label>
+                        </div>
+                        <div className="arch3-toggle-tile" title="贴入返图时自动添加渐变蒙版，使边缘自然过渡">
+                            <div className="arch3-toggle-tile-text">
+                                <span className="arch3-toggle-tile-name">边缘软边</span>
+                                <span className="arch3-toggle-tile-sub">渐变羽化自然过渡</span>
+                            </div>
+                            <label className="rh-toggle">
+                                <input
+                                    type="checkbox"
+                                    checked={placeEdgeFeatherEnabled}
+                                    onChange={(e) => handlePlaceEdgeFeatherChange(e.target.checked)}
+                                />
+                                <span className="rh-toggle-slider" />
+                            </label>
+                        </div>
+                        <div className="arch3-toggle-tile" title="贴入完成后恢复矩形选区">
+                            <div className="arch3-toggle-tile-text">
+                                <span className="arch3-toggle-tile-name">保留选区</span>
+                                <span className="arch3-toggle-tile-sub">贴回后恢复选区</span>
+                            </div>
+                            <label className="rh-toggle">
+                                <input
+                                    type="checkbox"
+                                    checked={placeKeepSelection}
+                                    onChange={(e) => handlePlaceKeepSelectionChange(e.target.checked)}
+                                />
+                                <span className="rh-toggle-slider" />
+                            </label>
+                        </div>
+                        <div className="arch3-toggle-tile" title={voiceEnabled ? "回图完成后播放成功/失败音效" : "关闭后不播放成功/失败音效"}>
+                            <div className="arch3-toggle-tile-text">
+                                <span className="arch3-toggle-tile-name">语音提示</span>
+                                <span className="arch3-toggle-tile-sub">{voiceEnabled ? "完成播报音效" : "已静音"}</span>
+                            </div>
+                            <label className="rh-toggle">
+                                <input type="checkbox" checked={voiceEnabled} onChange={(e) => handleVoiceEnabledChange(e.target.checked)} />
+                                <span className="rh-toggle-slider" />
+                            </label>
+                        </div>
+                    </div>
+                </div>
                 <div className="rh-interaction-section rh-interaction-section-box">
-                    <div className="rh-interaction-row">
-                        <label className="rh-interaction-label">
-                            <span>自动回传</span>
-                            <span className="rh-interaction-desc">{autoReturnOn ? "任务完成后自动贴回 PS" : "关闭后停在任务队列等待手动贴回"}</span>
-                        </label>
-                        <label className="rh-toggle">
-                            <input type="checkbox" checked={autoReturnOn} onChange={(e) => handleAutoReturnChange(e.target.checked)} />
-                            <span className="rh-toggle-slider" />
-                        </label>
-                    </div>
-                    <div className="rh-interaction-row">
-                        <label className="rh-interaction-label">
-                            <span>并发回传图片打组</span>
-                            <span className="rh-interaction-desc">{concurrentGroupOn ? "并发回图放入同一个图层组" : "并发回图逐张贴入"}</span>
-                        </label>
-                        <label className="rh-toggle">
-                            <input type="checkbox" checked={concurrentGroupOn} onChange={(e) => handleConcurrentGroupChange(e.target.checked)} />
-                            <span className="rh-toggle-slider" />
-                        </label>
-                    </div>
-                    <div className="rh-interaction-row">
-                        <label className="rh-interaction-label">
-                            <span>回图创建蒙版</span>
-                            <span className="rh-interaction-desc">贴回选区时创建硬边蒙版</span>
-                        </label>
-                        <label className="rh-toggle">
-                            <input
-                                type="checkbox"
-                                checked={placeCreateMaskEnabled}
-                                onChange={(e) => handlePlaceCreateMaskChange(e.target.checked)}
-                            />
-                            <span className="rh-toggle-slider" />
-                        </label>
-                    </div>
-                    <div className="rh-interaction-row">
-                        <label className="rh-interaction-label">
-                            <span>边缘软边</span>
-                            <span className="rh-interaction-desc">贴入返图时自动添加渐变蒙版，使边缘自然过渡</span>
-                        </label>
-                        <label className="rh-toggle">
-                            <input
-                                type="checkbox"
-                                checked={placeEdgeFeatherEnabled}
-                                onChange={(e) => handlePlaceEdgeFeatherChange(e.target.checked)}
-                            />
-                            <span className="rh-toggle-slider" />
-                        </label>
-                    </div>
-                    <div className="rh-interaction-row">
-                        <label className="rh-interaction-label">
-                            <span>保留选区</span>
-                            <span className="rh-interaction-desc">贴入完成后恢复矩形选区</span>
-                        </label>
-                        <label className="rh-toggle">
-                            <input
-                                type="checkbox"
-                                checked={placeKeepSelection}
-                                onChange={(e) => handlePlaceKeepSelectionChange(e.target.checked)}
-                            />
-                            <span className="rh-toggle-slider" />
-                        </label>
-                    </div>
+                    <div className="arch3-settings-group-title">目录与缓存管理</div>
                     <div className="rh-interaction-row rh-result-folder-row" onDoubleClick={handleOpenCache}>
                         <label className="rh-interaction-label">
                             <span>回图文件夹</span>
@@ -417,16 +445,7 @@ export function SharedInteractionSettingsContent({
                     </div>
                 </div>
                 <div className="rh-interaction-section rh-interaction-section-box">
-                    <div className="rh-interaction-row">
-                        <label className="rh-interaction-label">
-                            <span>语音开关</span>
-                            <span className="rh-interaction-desc">{voiceEnabled ? "回图完成后播放成功/失败音效" : "关闭后不播放成功/失败音效"}</span>
-                        </label>
-                        <label className="rh-toggle">
-                            <input type="checkbox" checked={voiceEnabled} onChange={(e) => handleVoiceEnabledChange(e.target.checked)} />
-                            <span className="rh-toggle-slider" />
-                        </label>
-                    </div>
+                    <div className="arch3-settings-group-title">音效配置</div>
                     <div className="rh-interaction-row rh-sound-row">
                         <label className="rh-interaction-label">
                             <span>回图成功音效</span>
@@ -457,31 +476,34 @@ export function SharedInteractionSettingsContent({
                 </div>
             </div>
 
-            {clearStep > 0 && (
-                <div className="xl-popup-overlay" onClick={() => !clearing && setClearStep(0)}>
-                    <div className="xl-popup-dialog xl-popup-dialog-danger" onClick={(e) => e.stopPropagation()}>
-                        <div className="xl-popup-icon">!</div>
-                        <div className="xl-popup-title">确认清空回图缓存 {clearStep}/3</div>
-                        <div className="xl-popup-subtitle">将直接删除 PluginData / image_cache 内的缓存文件。</div>
-                        <div className="xl-popup-body">
-                            <div className="xl-danger-note">第三次确认后才会执行。自定义回图文件夹不会被清理。</div>
-                        </div>
-                        <div className="xl-popup-actions">
-                            <button className="xl-btn xl-btn-secondary" onClick={() => !clearing && setClearStep(0)} disabled={clearing}>取消</button>
-                            <button className={`xl-btn xl-btn-danger ${clearing ? "is-loading" : ""}`} onClick={handleClearCacheConfirm} disabled={clearing}>
-                                {clearing ? "清理中..." : clearStep >= 3 ? "第三次确认并清理" : "继续确认"}
-                            </button>
+            {clearStep > 0 && (() => {
+                const clearDialog = (
+                    <div className="xl-popup-overlay" onClick={() => !clearing && setClearStep(0)}>
+                        <div className="xl-popup-dialog xl-popup-dialog-danger" onClick={(e) => e.stopPropagation()}>
+                            <div className="xl-popup-icon">!</div>
+                            <div className="xl-popup-title">确认清空回图缓存 {clearStep}/3</div>
+                            <div className="xl-popup-subtitle">将直接删除 PluginData / image_cache 内的缓存文件。</div>
+                            <div className="xl-popup-body">
+                                <div className="xl-danger-note">第三次确认后才会执行。自定义回图文件夹不会被清理。</div>
+                            </div>
+                            <div className="xl-popup-actions">
+                                <button className="xl-btn xl-btn-secondary" onClick={() => !clearing && setClearStep(0)} disabled={clearing}>取消</button>
+                                <button className={`xl-btn xl-btn-danger ${clearing ? "is-loading" : ""}`} onClick={handleClearCacheConfirm} disabled={clearing}>
+                                    {clearing ? "清理中..." : clearStep >= 3 ? "第三次确认并清理" : "继续确认"}
+                                </button>
+                            </div>
                         </div>
                     </div>
-                </div>
-            )}
+                );
+                return typeof document !== "undefined" && document.body ? createPortal(clearDialog, document.body) : clearDialog;
+            })()}
         </>
     );
 }
 
 export function SharedInteractionSettingsCard({ defaultOpen = true, dragHandle, ...props }) {
     return (
-        <SettingsCard cardClass="rh-interaction-card" icon="⚡" title="交互" defaultOpen={defaultOpen} dragHandle={dragHandle}>
+        <SettingsCard cardClass="rh-interaction-card" icon={<IconSettingSliders />} title="交互与缓存" defaultOpen={defaultOpen} dragHandle={dragHandle}>
             <SharedInteractionSettingsContent {...props} />
         </SettingsCard>
     );
@@ -535,18 +557,18 @@ export function SharedPersonalizationSettingsContent({
         const nextMode = mode === "light" ? "light" : "dark";
         setThemeMode?.(nextMode);
         if (nextMode === "light") {
-            setThemeColorStart?.("#38d7c8");
-            setThemeColorEnd?.("#8b7cff");
-            setOpacity?.(0.25);
-            setBlur?.(0);
-            setTextColor?.("#ffffff");
+            setThemeColorStart?.("#f5b553");
+            setThemeColorEnd?.("#e6a23c");
+            setOpacity?.(0.9);
+            setBlur?.(5);
+            setTextColor?.("#181c24");
             return;
         }
-        setThemeColorStart?.("#78e4d3");
-        setThemeColorEnd?.("#7fa9ff");
-        setOpacity?.(0.08);
-        setBlur?.(0);
-        setTextColor?.("#eef5f7");
+        setThemeColorStart?.("#f5b553");
+        setThemeColorEnd?.("#df912a");
+        setOpacity?.(0.9);
+        setBlur?.(5);
+        setTextColor?.("#f3f5f8");
     }, [setBlur, setOpacity, setTextColor, setThemeColorEnd, setThemeColorStart, setThemeMode]);
 
     const activeThemeMode = themeMode === "light" ? "light" : "dark";
@@ -600,16 +622,18 @@ export function SharedPersonalizationSettingsContent({
                             {customBgImage && (
                                 <>
                                     <div className="rh-personalization-slider-item">
-                                        <label>背景透明度: {Math.round(customBgOpacity * 100)}%</label>
+                                        <label>背景透明</label>
                                         <div className="rh-personalization-slider-wrapper">
                                             <input type="range" min="0.05" max="1" step="0.05" value={customBgOpacity} onChange={(e) => setCustomBgOpacity(parseFloat(e.target.value))} className="xlrh-slider" />
                                         </div>
+                                        <span className="rh-personalization-slider-val">{Math.round(customBgOpacity * 100)}%</span>
                                     </div>
                                     <div className="rh-personalization-slider-item">
-                                        <label>背景模糊: {customBgBlur}px</label>
+                                        <label>背景模糊</label>
                                         <div className="rh-personalization-slider-wrapper">
                                             <input type="range" min="0" max="20" step="1" value={customBgBlur} onChange={(e) => setCustomBgBlur(parseInt(e.target.value, 10))} className="xlrh-slider" />
                                         </div>
+                                        <span className="rh-personalization-slider-val">{customBgBlur}px</span>
                                     </div>
                                 </>
                             )}
@@ -618,23 +642,18 @@ export function SharedPersonalizationSettingsContent({
                 </div>
             </div>
             <div className="rh-personalization-section">
-                <div className="rh-personalization-section-title">主渐变</div>
-                <div className="rh-personalization-color-row">
+                <div className="rh-personalization-section-title">色彩微调（渐变与文字）</div>
+                <div className="arch3-settings-color-grid">
                     <div className="rh-personalization-color-item">
-                        <label>起始颜色</label>
+                        <label>起始色</label>
                         <input type="color" value={themeColorStart} onChange={(e) => setThemeColorStart(e.target.value)} className="rh-color-picker" />
                     </div>
                     <div className="rh-personalization-color-item">
-                        <label>结束颜色</label>
+                        <label>结束色</label>
                         <input type="color" value={themeColorEnd} onChange={(e) => setThemeColorEnd(e.target.value)} className="rh-color-picker" />
                     </div>
-                </div>
-            </div>
-            <div className="rh-personalization-section">
-                <div className="rh-personalization-section-title">字体颜色</div>
-                <div className="rh-personalization-color-row">
                     <div className="rh-personalization-color-item">
-                        <label>全局字体颜色</label>
+                        <label>字体色</label>
                         <input type="color" value={textColor} onChange={(e) => setTextColor(e.target.value)} className="rh-color-picker" />
                     </div>
                 </div>
@@ -642,16 +661,18 @@ export function SharedPersonalizationSettingsContent({
             <div className="rh-personalization-section">
                 <div className="rh-personalization-section-title">玻璃效果</div>
                 <div className="rh-personalization-slider-item">
-                    <label>透明度: {Math.round(opacity * 100)}%</label>
+                    <label>透明度</label>
                     <div className="rh-personalization-slider-wrapper">
                         <input type="range" min="0" max="1" step="0.05" value={opacity} onChange={(e) => setOpacity(parseFloat(e.target.value))} className="xlrh-slider" />
                     </div>
+                    <span className="rh-personalization-slider-val">{Math.round(opacity * 100)}%</span>
                 </div>
                 <div className="rh-personalization-slider-item">
-                    <label>模糊程度: {blur}px</label>
+                    <label>模糊程度</label>
                     <div className="rh-personalization-slider-wrapper">
                         <input type="range" min="0" max="30" step="1" value={blur} onChange={(e) => setBlur(parseInt(e.target.value, 10))} className="xlrh-slider" />
                     </div>
+                    <span className="rh-personalization-slider-val">{blur}px</span>
                 </div>
             </div>
         </div>
@@ -660,7 +681,7 @@ export function SharedPersonalizationSettingsContent({
 
 export function SharedPersonalizationSettingsCard({ defaultOpen = true, dragHandle, ...props }) {
     return (
-        <SettingsCard cardClass="rh-personalization-card" icon="🎨" title="个性化" defaultOpen={defaultOpen} dragHandle={dragHandle}>
+        <SettingsCard cardClass="rh-personalization-card" icon={<IconSettingPalette />} title="外观个性" defaultOpen={defaultOpen} dragHandle={dragHandle}>
             <SharedPersonalizationSettingsContent {...props} />
         </SettingsCard>
     );

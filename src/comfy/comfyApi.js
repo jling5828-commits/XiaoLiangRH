@@ -105,7 +105,7 @@ function wait(ms) {
 }
 
 function isComfyUnavailableMessage(message) {
-    return /Network request failed|HTTP 0|HTTP 502|HTTP 503|HTTP 504|Service Unavailable|Bad Gateway|Gateway Timeout|实例可能正在启动|正在启动|请稍后/i.test(String(message || ""));
+    return /Network request failed|HTTP 0|HTTP 502|HTTP 503|HTTP 504|Service Unavailable|Bad Gateway|Gateway Timeout|请求超时|timeout|timed out|ETIMEDOUT|实例可能正在启动|正在启动|请稍后/i.test(String(message || ""));
 }
 
 function comfyUnavailableError(error) {
@@ -192,7 +192,22 @@ export async function ensureComfyReady(baseUrl) {
     }
 }
 
-export async function fetchComfyWorkflowList(baseUrl) {
+function comfyUserHeaders(userId) {
+    const id = cleanText(userId);
+    return id ? { "Comfy-User": id } : {};
+}
+
+async function fetchComfyUsers(baseUrl) {
+    try {
+        const data = await comfyFetchJson(baseUrl, "/users", { timeoutMs: 10000 });
+        const users = data?.users && typeof data.users === "object" ? data.users : {};
+        return Object.entries(users).map(([id, name]) => ({ id, name: cleanText(name) || id }));
+    } catch (_) {
+        return [];
+    }
+}
+
+async function fetchComfyWorkflowListForUser(baseUrl, user = null) {
     const paths = [
         "/api/userdata?dir=workflows&recurse=true&full_info=true",
         "/userdata?dir=workflows&recurse=true&full_info=true",
@@ -202,14 +217,43 @@ export async function fetchComfyWorkflowList(baseUrl) {
     let lastMessage = "标准 Comfy 未返回工作流列表";
     for (const path of paths) {
         try {
-            const data = await comfyFetchJson(baseUrl, path, { timeoutMs: 10000 });
+            const data = await comfyFetchJson(baseUrl, path, { timeoutMs: 10000, headers: comfyUserHeaders(user?.id) });
             const list = normalizeWorkflowListResponse(data, path.includes("dir=workflows") ? "workflows/" : "");
-            if (list.length > 0) return { ok: true, workflows: list };
+            if (list.length > 0) {
+                const workflows = user
+                    ? list.map((item) => ({
+                        ...item,
+                        id: `server:${encodeURIComponent(user.id)}:${item.path}`,
+                        userId: user.id,
+                        userName: user.name,
+                    }))
+                    : list;
+                return { ok: true, workflows };
+            }
         } catch (error) {
             lastMessage = error?.message || String(error);
         }
     }
     return { ok: false, workflows: [], message: lastMessage };
+}
+
+export async function fetchComfyWorkflowList(baseUrl) {
+    const defaultResult = await fetchComfyWorkflowListForUser(baseUrl);
+    if (defaultResult.ok) return defaultResult;
+
+    const users = await fetchComfyUsers(baseUrl);
+    const workflows = [];
+    for (const user of users) {
+        const result = await fetchComfyWorkflowListForUser(baseUrl, user);
+        if (result.ok) workflows.push(...result.workflows);
+    }
+    if (workflows.length > 0) return { ok: true, workflows };
+
+    return {
+        ok: false,
+        workflows: [],
+        message: "服务器中没有可读取的已保存工作流。请先在 ComfyUI 中保存当前工作流，再点击刷新；仅在浏览器中打开但未保存的画布无法通过 HTTP 读取。",
+    };
 }
 
 function normalizeWorkflowListResponse(data, prefix = "") {
@@ -225,13 +269,13 @@ function normalizeWorkflowListResponse(data, prefix = "") {
         .filter(Boolean);
 }
 
-export async function fetchComfyWorkflowJson(baseUrl, path) {
+export async function fetchComfyWorkflowJson(baseUrl, path, userId = "") {
     const encoded = encodeUserDataPath(path);
     const attempts = [`/api/userdata/${encoded}`, `/userdata/${encoded}`];
     let lastError = null;
     for (const endpoint of attempts) {
         try {
-            return await comfyFetchJson(baseUrl, endpoint, { timeoutMs: 15000 });
+            return await comfyFetchJson(baseUrl, endpoint, { timeoutMs: 15000, headers: comfyUserHeaders(userId) });
         } catch (error) {
             lastError = error;
         }
@@ -246,21 +290,29 @@ export async function fetchComfyObjectInfoForClasses(baseUrl, classTypes, baseIn
         .filter((item) => item && !/^Reroute\b/i.test(item) && !nextInfo[item]);
     if (missing.length === 0) return nextInfo;
 
-    let lastError = null;
     for (const classType of missing) {
         let loaded = false;
+        let gotHttpResponse = false;
+        let unreachableError = null;
         for (const root of ["/api/object_info/", "/object_info/"]) {
             try {
                 const data = await comfyFetchJson(baseUrl, `${root}${encodeURIComponent(classType)}`, { timeoutMs: 8000 });
+                gotHttpResponse = true;
                 Object.assign(nextInfo, data || {});
                 loaded = !!nextInfo[classType];
                 if (loaded) break;
             } catch (error) {
-                lastError = error;
+                const status = Number(error?.status || 0);
+                const unavailable = comfyUnavailableError(error);
+                if (unavailable || status === 0) {
+                    unreachableError = unavailable || error;
+                } else {
+                    gotHttpResponse = true;
+                }
             }
         }
-        if (!loaded) {
-            throw lastError || new Error(`读取 Comfy 节点失败：${classType}`);
+        if (!loaded && !gotHttpResponse && unreachableError) {
+            throw unreachableError;
         }
     }
     return nextInfo;
@@ -308,13 +360,7 @@ export async function queueComfyPrompt(baseUrl, prompt, clientId, workflow = nul
     const missingLinks = findMissingPromptLinks(prompt);
     if (missingLinks.length) throw new Error(`Comfy 工作流存在悬空节点引用：${missingLinks.join("，")}`);
     const body = buildComfyQueueBody(prompt, id, workflow);
-    let data;
-    try {
-        data = await comfyFetchJson(baseUrl, "/prompt", { method: "POST", body, timeoutMs: 20000 });
-    } catch (error) {
-        if (error?.status < 400 || error.status >= 500) throw error;
-        data = await comfyFetchJson(baseUrl, "/prompt", { method: "POST", body: { prompt, client_id: id }, timeoutMs: 20000 });
-    }
+    const data = await comfyFetchJson(baseUrl, "/prompt", { method: "POST", body, timeoutMs: 20000 });
     if (hasComfyNodeErrors(data?.node_errors)) {
         throw new Error(formatComfyNodeErrors(data.node_errors) || "Comfy 节点校验失败");
     }
@@ -338,9 +384,10 @@ async function getComfyQueue(baseUrl) {
 
 export async function interruptComfy(baseUrl, promptId) {
     const bodies = promptId ? [{ prompt_id: promptId }, {}] : [{}];
+    const paths = ["/interrupt", "/api/interrupt"];
     let lastError = null;
-    for (const path of ["/interrupt", "/api/interrupt"]) {
-        for (const body of bodies) {
+    for (const body of bodies) {
+        for (const path of paths) {
             try {
                 return await comfyFetchJson(baseUrl, path, { method: "POST", body, timeoutMs: 8000 });
             } catch (error) {
@@ -366,15 +413,33 @@ async function deleteComfyQueueItem(baseUrl, promptId) {
 
 export async function cancelComfyPrompt(baseUrl, promptId) {
     const results = [];
-    try {
-        results.push(await interruptComfy(baseUrl, promptId));
-    } catch (_) {
-        /* best effort */
+    if (promptId) {
+        try {
+            results.push(await deleteComfyQueueItem(baseUrl, promptId));
+        } catch (_) {
+            /* best effort */
+        }
     }
-    try {
-        results.push(await deleteComfyQueueItem(baseUrl, promptId));
-    } catch (_) {
-        /* best effort */
+    let shouldInterrupt = true;
+    if (promptId) {
+        try {
+            const queue = await getComfyQueue(baseUrl);
+            if (queue && typeof queue === "object") {
+                const running = queue.queue_running || queue.running;
+                if (running != null) {
+                    shouldInterrupt = hasComfyPromptId(running, promptId);
+                }
+            }
+        } catch (_) {
+            /* fall through to best-effort interrupt */
+        }
+    }
+    if (shouldInterrupt) {
+        try {
+            results.push(await interruptComfy(baseUrl, promptId));
+        } catch (_) {
+            /* best effort */
+        }
     }
     return results;
 }
@@ -394,23 +459,30 @@ async function snapshotComfyImageUrl(imageUrl, opts = {}) {
     if (!url || url.startsWith("data:")) return url;
     if (opts.signal?.aborted) throw new Error("已取消");
     let lastStatus = 0;
+    let lastError = null;
     for (let attempt = 1; attempt <= 4; attempt += 1) {
         const fetchUrl = `${url}${url.includes("?") ? "&" : "?"}_xlrh_dl=${Date.now()}_${attempt}_${Math.random().toString(36).slice(2)}`;
-        const response = await hostFetch(fetchUrl, {
-            method: "GET",
-            headers: { "Cache-Control": "no-store", Pragma: "no-cache" },
-            returnBinary: true,
-            timeoutMs: opts.imageTimeoutMs || 660000,
-        });
-        if (opts.signal?.aborted) throw new Error("已取消");
-        lastStatus = response?.status || 0;
-        if (response?.ok && response.bodyBase64) {
-            const mime = comfyImageMimeFromContentTypeOrUrl(response.contentType, url);
-            return `data:${mime};base64,${response.bodyBase64}`;
+        try {
+            const response = await hostFetch(fetchUrl, {
+                method: "GET",
+                headers: { "Cache-Control": "no-store", Pragma: "no-cache" },
+                returnBinary: true,
+                timeoutMs: opts.imageTimeoutMs || 660000,
+            });
+            if (opts.signal?.aborted) throw new Error("已取消");
+            lastStatus = response?.status || 0;
+            if (response?.ok && response.bodyBase64) {
+                const mime = comfyImageMimeFromContentTypeOrUrl(response.contentType, url);
+                return `data:${mime};base64,${response.bodyBase64}`;
+            }
+            lastError = null;
+        } catch (err) {
+            if (opts.signal?.aborted || String(err?.message || "") === "已取消") throw new Error("已取消");
+            lastError = err;
         }
         await wait(250 * attempt);
     }
-    throw new Error(`Comfy 回图下载失败：HTTP ${lastStatus}`);
+    throw lastError || new Error(`Comfy 回图下载失败：HTTP ${lastStatus}`);
 }
 
 async function snapshotComfyResultImages(result, opts = {}) {
@@ -419,65 +491,8 @@ async function snapshotComfyResultImages(result, opts = {}) {
     return { ...result, urls, remoteUrls: result?.urls || [], images: result?.images || [] };
 }
 
-function buildComfySocketUrl(baseUrl, clientId) {
-    const url = new URL(joinComfyUrl(baseUrl, "/ws"));
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    url.searchParams.set("clientId", clientId);
-    return url.toString();
-}
-
-function extractComfyImagesFromOutput(output, baseUrl, promptId = "") {
-    const urls = [];
-    for (const key of ["images", "gifs"]) {
-        for (const image of Array.isArray(output?.[key]) ? output[key] : []) {
-            if (image?.filename || image?.name) urls.push(buildComfyViewUrl(baseUrl, image, promptId));
-        }
-    }
-    return urls;
-}
-
 function isComfyOutputLikeClassType(classType) {
     return /(preview.*image|save.*image|image.*save|output.*image|image.*output)/i.test(String(classType || ""));
-}
-
-function extractComfyImagesFromExecutedOutput(output, baseUrl, promptId, prompt, nodeId) {
-    const urls = [];
-    const images = [];
-    for (const key of ["images", "gifs"]) {
-        for (const image of Array.isArray(output?.[key]) ? output[key] : []) {
-            if (!(image?.filename || image?.name)) continue;
-            const url = buildComfyViewUrl(baseUrl, image, promptId);
-            urls.push(url);
-            images.push({
-                ...image,
-                nodeId,
-                classType: prompt?.[nodeId]?.class_type || "",
-                outputType: key,
-                url,
-            });
-        }
-    }
-    return { urls, images };
-}
-
-function comfyResultImageName(image) {
-    return String(image?.filename || image?.name || image?.url || "").trim();
-}
-
-function matchesComfyPrompt(data, promptId) {
-    const id = data?.prompt_id || data?.promptId;
-    if (!promptId) return true;
-    if (!id) return true;
-    return String(id || "") === String(promptId);
-}
-
-function isComfyExecutionComplete(type, data) {
-    if (type === "execution_success") return true;
-    if (type !== "executing") return false;
-    const node = data?.node ?? data?.node_id ?? data?.nodeId ?? data?.current_node;
-    if (node == null) return true;
-    const text = String(node).trim();
-    return !text || /^(none|null)$/i.test(text);
 }
 
 function formatComfyExecutionError(data) {
@@ -544,130 +559,16 @@ function comfyPromptQueueState(queue, promptId) {
     return hasComfyPromptId(queue, promptId) ? "queued" : "";
 }
 
-function markComfyProgress(opts, data) {
-    if (opts.progressState) opts.progressState.lastProgressAt = Date.now();
-    if (typeof opts.onProgress === "function") opts.onProgress(data || {});
-}
-
-export function startComfyEventImageWait(baseUrl, promptId, opts = {}) {
-    if (!opts.clientId || typeof WebSocket === "undefined") return { promise: new Promise(() => {}), close() {} };
-    let socket = null;
-    let settled = false;
-    let abortHandler = null;
-    const collected = [];
-    const seenImages = new Set();
-    const expectedOutputSuffix = cleanText(opts.outputSuffix);
-    const pushCollectedImage = (image, remoteUrl) => {
-        const identity = [
-            image?.filename || image?.name || "",
-            image?.subfolder || "",
-            image?.type || "",
-            image?.nodeId || "",
-            image?.outputType || "",
-        ].join("|");
-        if (seenImages.has(identity)) return;
-        seenImages.add(identity);
-        collected.push({
-            image,
-            remoteUrl,
-            snapshot: snapshotComfyImageUrl(remoteUrl, opts).catch(() => remoteUrl),
-        });
-    };
-    const buildResult = async () => {
-        const resolvedUrls = await Promise.all(collected.map((item) => item.snapshot));
-        return {
-            source: "event",
-            promptId,
-            urls: resolvedUrls,
-            remoteUrls: collected.map((item) => item.remoteUrl),
-            images: collected.map((item, index) => ({ ...item.image, url: resolvedUrls[index] })),
-        };
-    };
-    const close = () => {
-        if (abortHandler) opts.signal?.removeEventListener?.("abort", abortHandler);
-        try {
-            if (socket && socket.readyState !== WebSocket.CLOSED) socket.close();
-        } catch (_) {
-            /* best effort */
-        }
-    };
-    const promise = new Promise((resolve, reject) => {
-        const finish = (handler, value) => {
-            if (settled) return;
-            settled = true;
-            close();
-            Promise.resolve(typeof value === "function" ? value() : value).then(handler, handler);
-        };
-        try {
-            socket = new WebSocket(buildComfySocketUrl(baseUrl, opts.clientId));
-        } catch (_) {
-            return;
-        }
-        abortHandler = () => finish(reject, new Error("已取消"));
-        if (opts.signal?.aborted) return abortHandler();
-        opts.signal?.addEventListener?.("abort", abortHandler, { once: true });
-        socket.onopen = () => {
-            if (opts.progressState) opts.progressState.webSocketOpenAt = Date.now();
-        };
-        socket.onmessage = (event) => {
-            try {
-                const packet = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
-                const type = String(packet?.type || "").toLowerCase();
-                const data = packet?.data || packet?.detail || {};
-                const packetPromptId = data?.prompt_id || data?.promptId;
-                const hasPacketPromptId = packetPromptId != null && String(packetPromptId).trim() !== "";
-                if (hasPacketPromptId && !matchesComfyPrompt(data, promptId)) return;
-                if (["execution_start", "executing", "progress", "execution_cached"].includes(type)) {
-                    if (opts.progressState && !opts.progressState.executionStartedAt) opts.progressState.executionStartedAt = Date.now();
-                    markComfyProgress(opts, data);
-                }
-                if (type === "executed") {
-                    const output = data?.output || data?.output_data || data?.result || data?.detail?.output || null;
-                    const nodeId = String(data?.node ?? data?.node_id ?? data?.nodeId ?? data?.current_node ?? "");
-                    if (output) {
-                        const extracted = extractComfyImagesFromExecutedOutput(output, baseUrl, promptId, opts.prompt, nodeId);
-                        for (let index = 0; index < extracted.images.length; index += 1) {
-                            if (!hasPacketPromptId && expectedOutputSuffix && !comfyResultImageName(extracted.images[index]).includes(expectedOutputSuffix)) continue;
-                            pushCollectedImage(extracted.images[index], extracted.urls[index]);
-                        }
-                    }
-                    markComfyProgress(opts, data);
-                } else if (type === "execution_success" || isComfyExecutionComplete(type, data)) {
-                    if (!hasPacketPromptId && expectedOutputSuffix && collected.length === 0) return;
-                    finish(resolve, buildResult);
-                } else if (type === "execution_error") {
-                    const error = new Error(formatComfyExecutionError(data));
-                    error.kind = "comfy-execution";
-                    finish(reject, error);
-                } else if (type === "execution_interrupted") {
-                    const error = new Error("宸插彇娑?");
-                    error.kind = "comfy-execution";
-                    finish(reject, error);
-                }
-            } catch (_) {
-                /* socket messages are best effort */
-            }
-        };
-        socket.onerror = () => {
-            if (settled) return;
-            const error = new Error("Comfy WebSocket 连接错误");
-            error.kind = "socket";
-            finish(reject, error);
-        };
-        socket.onclose = () => {
-            if (settled) return;
-            const error = new Error("Comfy WebSocket 已关闭");
-            error.kind = "socket";
-            finish(reject, error);
-        };
-    });
-    return { promise, close };
-}
-
 function normalizeComfyOutputNodeIds(value) {
     if (!Array.isArray(value)) return null;
     const ids = value.map((item) => String(item || "").trim()).filter(Boolean);
     return ids.length > 0 ? new Set(ids) : null;
+}
+
+function isComfySaveLikeClassType(classType) {
+    const text = String(classType || "").trim();
+    if (!text || /^PreviewImage$/i.test(text)) return false;
+    return /^SaveImage$/i.test(text) || /(save.*image|image.*save|output.*image|image.*output|export.*image|image.*export|write.*image|image.*write)/i.test(text);
 }
 
 export function extractComfyImagesFromHistory(history, promptId, baseUrl, prompt = null, outputNodeIds = null) {
@@ -689,8 +590,15 @@ export function extractComfyImagesFromHistory(history, promptId, baseUrl, prompt
         }
         if (urls.length > 0) rows.push({ nodeId, classType: prompt?.[nodeId]?.class_type || "", urls, images });
     }
-    const saveRows = allowedNodeIds ? rows : rows.filter((row) => /^SaveImage$/i.test(row.classType));
-    const selectedRows = allowedNodeIds || saveRows.length > 0 ? saveRows : rows;
+    const saveRows = allowedNodeIds ? rows : rows.filter((row) => isComfySaveLikeClassType(row.classType));
+    const outputTypeRows = allowedNodeIds ? rows : rows.filter((row) => row.images.some((img) => String(img?.type || "").toLowerCase() === "output"));
+    const selectedRows = allowedNodeIds
+        ? rows
+        : saveRows.length > 0
+            ? saveRows
+            : outputTypeRows.length > 0
+                ? outputTypeRows
+                : rows;
     return {
         urls: selectedRows.flatMap((row) => row.urls),
         images: selectedRows.flatMap((row) => row.images),
@@ -699,14 +607,19 @@ export function extractComfyImagesFromHistory(history, promptId, baseUrl, prompt
 
 async function waitForComfyHistoryImages(baseUrl, promptId, opts = {}) {
     let missingFromQueueCount = 0;
+    let unavailableErrors = 0;
+    const maxUnavailableErrors = Math.max(1, Number(opts.maxUnavailableErrors) || 20);
     while (true) {
         if (opts.signal?.aborted) throw new Error("已取消");
         let history;
         try {
             history = await getComfyHistory(baseUrl, promptId);
+            unavailableErrors = 0;
         } catch (error) {
             if (opts.signal?.aborted) throw new Error("已取消");
             if (comfyUnavailableError(error) || isComfyUnavailableMessage(error?.message || error)) {
+                unavailableErrors += 1;
+                if (unavailableErrors >= maxUnavailableErrors) throw error;
                 await wait(opts.pollMs || 1500);
                 continue;
             }
@@ -720,30 +633,35 @@ async function waitForComfyHistoryImages(baseUrl, promptId, opts = {}) {
             if (images.urls.length > 0) return { ...images, history };
             throw new Error("工作流完成但没有图片输出，请确认 SaveImage/PreviewImage 节点已启用");
         }
-        if (!item) {
-            try {
-                const queue = await getComfyQueue(baseUrl);
-                const queueState = comfyPromptQueueState(queue, promptId);
-                if (queueState || isComfyPromptQueued(queue, promptId)) {
-                    missingFromQueueCount = 0;
-                    if (typeof opts.onQueueStatus === "function") opts.onQueueStatus({ state: queueState || "queued", queue });
-                } else {
-                    missingFromQueueCount += 1;
-                    if (missingFromQueueCount >= 2) throw new Error("Comfy 任务已离开队列，但没有返回结果或错误");
-                }
-            } catch (error) {
-                if (opts.signal?.aborted) throw new Error("已取消");
-                if (!(comfyUnavailableError(error) || isComfyUnavailableMessage(error?.message || error))) throw error;
-            }
-        } else {
-            missingFromQueueCount = 0;
+        if (item && item?.status?.completed !== false) {
+            const partialImages = extractComfyImagesFromHistory(history, promptId, baseUrl, opts.prompt, opts.outputNodeIds);
+            if (partialImages.urls.length > 0) return { ...partialImages, history };
         }
-        await new Promise((resolve) => setTimeout(resolve, opts.pollMs || 1500));
+        try {
+            const queue = await getComfyQueue(baseUrl);
+            const queueState = comfyPromptQueueState(queue, promptId);
+            if (queueState || isComfyPromptQueued(queue, promptId)) {
+                missingFromQueueCount = 0;
+                if (typeof opts.onQueueStatus === "function") opts.onQueueStatus({ state: queueState || "queued", queue });
+            } else {
+                missingFromQueueCount += 1;
+                if (missingFromQueueCount >= 2) throw new Error("Comfy 任务已离开队列，但没有返回结果或错误");
+            }
+        } catch (error) {
+            if (opts.signal?.aborted) throw new Error("已取消");
+            if (comfyUnavailableError(error) || isComfyUnavailableMessage(error?.message || error)) {
+                unavailableErrors += 1;
+                if (unavailableErrors >= maxUnavailableErrors) throw error;
+            } else {
+                throw error;
+            }
+        }
+        await wait(opts.pollMs || 1500);
     }
 }
 
 export async function waitForComfyImages(baseUrl, promptId, opts = {}) {
-    const waitOpts = { ...opts, progressState: { lastProgressAt: Date.now(), webSocketOpenAt: 0, executionStartedAt: 0 } };
+    const waitOpts = { ...opts };
     const result = await waitForComfyHistoryImages(baseUrl, promptId, waitOpts);
     return await snapshotComfyResultImages(result, waitOpts);
 }

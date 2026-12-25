@@ -39,7 +39,13 @@ export async function safeOpenExternal(url, opts = {}) {
     }
 
     try {
-        await shell.openExternal(target);
+        const res = await shell.openExternal(target);
+        if (res && typeof res === "object" && res.ok === false) {
+            throw new Error(res.error || "打开链接失败");
+        }
+        if (typeof res === "string" && res.trim()) {
+            throw new Error(res.trim());
+        }
         return true;
     } catch (error) {
         if (isPermissionCancel(error)) {

@@ -2,10 +2,10 @@ import React from "react";
 import "./ProductModeButton.css";
 
 export const PRODUCT_MODE_ORDER = Object.freeze([
-    { id: "runninghub", label: "runninghub", title: "RunningHub" },
-    { id: "banana", label: "banana", title: "Banana" },
-    { id: "comfy", label: "comfy ui", title: "Comfy UI" },
-    { id: "forge", label: "forge ui", title: "Forge UI" },
+    { id: "runninghub", label: "RunningHub", title: "RunningHub" },
+    { id: "banana", label: "Banana", title: "Banana" },
+    { id: "comfy", label: "ComfyUI", title: "Comfy UI" },
+    { id: "forge", label: "ForgeUI", title: "Forge UI" },
 ]);
 
 export function nextProductMode(activeProduct) {

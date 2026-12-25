@@ -322,11 +322,20 @@ async function deleteFolderContents(folder) {
             try { await entry.delete(); } catch (_) {}
             continue;
         }
-        const data = await entry.read({ format: uxpFormats.binary });
-        const length = new Uint8Array(data).length;
-        await entry.delete();
-        files += 1;
-        bytes += length;
+        try {
+            let length = 0;
+            if (typeof entry.getMetadata === "function") {
+                try {
+                    const meta = await entry.getMetadata();
+                    length = Math.max(0, Number(meta?.size) || 0);
+                } catch (_) {
+                    length = 0;
+                }
+            }
+            await entry.delete();
+            files += 1;
+            bytes += length;
+        } catch (_) {}
     }
     return { files, folders, bytes };
 }
@@ -446,7 +455,7 @@ async function pruneRuntimeLogs(folder) {
         const stamp = Number(name.match(/xiaoliang-rh-(\d+)\.log$/)?.[1] || modified || Date.now());
         rows.push({ entry, name, stamp, active: name === LOG_FILE_NAME });
     }
-    rows.sort((a, b) => (a.active !== b.active ? (a.active ? 1 : -1) : b.stamp - a.stamp));
+    rows.sort((a, b) => (a.active !== b.active ? (a.active ? -1 : 1) : b.stamp - a.stamp));
     const keep = new Set(rows.slice(0, LOG_MAX_FILES).map((row) => row.name));
     for (const row of rows) {
         if (keep.has(row.name)) continue;

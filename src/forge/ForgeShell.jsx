@@ -7,7 +7,12 @@ import { captureAll, computeRhPlaceContextBoundsSync } from "../components/Image
 import { useSquareSelectionWarning } from "../components/ImageUpload/SquareSelectionWarning.jsx";
 import { CustomSelect } from "../components/CustomSelect.jsx";
 import { TaskPreviewThumb } from "../components/shared/TaskPreviewLightbox.jsx";
+import { Arch3TaskFilmstrip } from "../components/shared/Arch3TaskFilmstrip.jsx";
+import "../components/shared/arch3Layout.css";
+import { taskRunBatchText, taskRunCanTruncate, taskRunElapsedText, taskRunPlatform, taskRunPlatformLabel, taskRunPreviewBase64, taskRunStatusClass, taskRunSubmitTime, taskRunTitle } from "../components/shared/taskRunDisplay.js";
+import { taskQueueErrorText } from "../components/shared/taskErrorMessage.js";
 import { SettingsCard } from "../components/settings/SettingsCard.jsx";
+import { IconSettingPreset } from "../components/settings/Arch3SettingsTabs.jsx";
 import { EditableSliderValue } from "../components/EditableSliderValue.jsx";
 import { RhImagePreviewField } from "../runninghub/ui/RhImagePreviewField.jsx";
 import { RhParamAutoGrowTextarea } from "../runninghub/ui/RhParamAutoGrowTextarea.jsx";
@@ -25,7 +30,7 @@ import {
 import { pluginRuntimeHint } from "../utils/pluginRuntimePath.js";
 import { normalizeRhImageLongEdgeMax } from "../runninghub/rhImageLongEdge.js";
 import { RH_PS_CAPTURE_JPEG_QUALITY, normalizeRhUploadImageFormat, stripBase64FromDataUrl, base64ByteLength, rhCaptureFileName } from "../runninghub/ui/xlrhRhWorkPanelLogic.js";
-import { pruneCompletedRhRuns } from "../runninghub/hooks/xlrhRunQueueRecords.js";
+import { compactPendingUploadsForTaskPreview, pruneCompletedRhRuns } from "../runninghub/hooks/xlrhRunQueueRecords.js";
 import { ComfySettings } from "../comfy/ComfyShell.jsx";
 import {
     fetchForgeControlNetModels,
@@ -59,7 +64,6 @@ const FORGE_MAX_BATCH_SIZE = 16;
 const NONE_VALUE = "None";
 const FORGE_USER_PRESET_FOLDER = "forge_presets";
 const FORGE_USER_PRESET_PREFIX = "user_";
-const FORGE_PRESET_MIGRATION_KEY = "forge_presets_migrated_to_data_folder_v1";
 
 const IconRefresh = ({ className }) => (
     <svg className={className} width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -94,6 +98,36 @@ const IconHelp = () => (
 const PlayIcon = () => (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <polygon points="5 3 19 12 5 21 5 3" />
+    </svg>
+);
+
+const IconForgeCamera = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+        <circle cx="12" cy="13" r="4" />
+    </svg>
+);
+
+const IconForgeSparkle = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+    </svg>
+);
+
+const IconForgeSliders = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+        <line x1="4" y1="7" x2="20" y2="7" />
+        <circle cx="9" cy="7" r="2" fill="currentColor" />
+        <line x1="4" y1="17" x2="20" y2="17" />
+        <circle cx="15" cy="17" r="2" fill="currentColor" />
+    </svg>
+);
+
+const IconForgeLayers = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <polygon points="12 2 2 7 12 12 22 7 12 2" />
+        <polyline points="2 17 12 22 22 17" />
+        <polyline points="2 12 12 17 22 12" />
     </svg>
 );
 
@@ -157,6 +191,8 @@ function uploadRecordFromCapture(capture, previousUpload) {
         uploadHeight: capture.uploadHeight ?? prior.uploadHeight,
         uploadFormat: capture.uploadFormat ?? prior.uploadFormat,
         uploadByteLength: capture.uploadByteLength ?? prior.uploadByteLength,
+        docId: capture?.docId ?? prior?.docId ?? null,
+        bounds: capture?.bounds ?? prior?.bounds ?? null,
     };
     const sessionId = String(capture.uploadSessionId || "").trim();
     if (sessionId) return { ...common, uploadSessionId: sessionId, base64: "" };
@@ -164,16 +200,26 @@ function uploadRecordFromCapture(capture, previousUpload) {
     return { ...common, uploadSessionId: "", base64, uploadByteLength: capture.uploadByteLength ?? base64ByteLength(base64) };
 }
 
-async function uploadRecordToBase64(uploadRecord) {
+function hasForgeUploadSource(uploadRecord) {
+    return Boolean(
+        String(uploadRecord?.uploadSessionId || "").trim() ||
+        String(uploadRecord?.base64 || "").trim()
+    );
+}
+
+async function materializeForgeUploadRecord(uploadRecord) {
     const sessionId = String(uploadRecord?.uploadSessionId || "").trim();
-    if (!sessionId) return String(uploadRecord?.base64 || "");
-    try {
-        const res = await xiaoliangRhPeekUploadSessionRawBase64(sessionId);
-        if (!res?.ok || !res.rawBase64) throw new Error(res?.message || "读取图片会话失败");
-        return String(res.rawBase64 || "");
-    } finally {
-        await xiaoliangRhReleaseUploadSession(sessionId).catch(() => {});
-    }
+    if (!sessionId) return uploadRecord;
+    const res = await xiaoliangRhPeekUploadSessionRawBase64(sessionId);
+    if (!res?.ok || !res.rawBase64) throw new Error(res?.message || "读取图片会话失败");
+    const base64 = String(res.rawBase64 || "");
+    await xiaoliangRhReleaseUploadSession(sessionId).catch(() => {});
+    return {
+        ...uploadRecord,
+        uploadSessionId: "",
+        base64,
+        uploadByteLength: uploadRecord?.uploadByteLength ?? base64ByteLength(base64),
+    };
 }
 
 function releaseUploadRecord(uploadRecord) {
@@ -182,6 +228,8 @@ function releaseUploadRecord(uploadRecord) {
 }
 
 function asNumber(value, fallback, min = -Infinity, max = Infinity) {
+    if (value === "" || value === null || value === undefined || typeof value === "boolean") return fallback;
+    if (typeof value === "string" && !value.trim()) return fallback;
     const n = Number(value);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, n));
@@ -285,7 +333,6 @@ function normalizeUserPreset(value, fileName) {
 async function loadForgeUserPresets() {
     const { folder, created } = await getForgePresetFolderInfo();
     if (created) await restoreMissingForgeDefaultPresets(folder);
-    await migrateLegacyPluginForgePresets(folder);
     const entries = (await folder.getEntries()).sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "zh-Hans-CN"));
     const out = [];
     for (const entry of entries || []) {
@@ -316,48 +363,26 @@ async function restoreMissingForgeDefaultPresets(targetFolder) {
     return restored;
 }
 
-function hasMigratedLegacyForgePresets() {
-    try {
-        return localStorage.getItem(FORGE_PRESET_MIGRATION_KEY) === "1";
-    } catch (_) {
-        return false;
-    }
-}
-
-function markLegacyForgePresetsMigrated() {
-    try {
-        localStorage.setItem(FORGE_PRESET_MIGRATION_KEY, "1");
-    } catch (_) {}
-}
-
-async function migrateLegacyPluginForgePresets(targetFolder) {
-    if (hasMigratedLegacyForgePresets()) return 0;
-    const folder = targetFolder || await getForgePresetFolder();
-    let migrated = 0;
-    try {
-        const existingEntries = await folder.getEntries();
-        const existing = new Set((existingEntries || []).filter((entry) => entry?.isFile !== false).map((entry) => String(entry.name || "")));
-        const pluginFolder = await uxpFs.getPluginFolder();
-        const legacyFolder = await pluginFolder.getEntry(FORGE_USER_PRESET_FOLDER);
-        const legacyEntries = await legacyFolder.getEntries();
-        for (const entry of legacyEntries || []) {
-            const fileName = String(entry?.name || "");
-            if (entry?.isFile === false || !/\.json$/i.test(fileName) || existing.has(fileName)) continue;
-            const file = await folder.createFile(fileName, { overwrite: false });
-            await file.write(await entry.read({ format: uxpFormats.utf8 }), { format: uxpFormats.utf8 });
-            existing.add(fileName);
-            migrated += 1;
-        }
-    } catch (_) {
-        // 旧插件目录没有预设时直接跳过。
-    }
-    markLegacyForgePresetsMigrated();
-    return migrated;
-}
-
 async function saveForgeUserPreset(preset) {
     const folder = await getForgePresetFolder();
-    const file = await folder.createFile(`${safePresetFileName(preset.name || preset.id)}.json`, { overwrite: true });
+    const baseName = safePresetFileName(preset.name || preset.id);
+    let fileName = preset.fileName;
+    if (!fileName) {
+        const candidate = `${baseName}.json`;
+        const entries = await folder.getEntries().catch(() => []);
+        const conflict = (entries || []).find((entry) => entry?.isFile !== false && String(entry?.name || "").toLowerCase() === candidate.toLowerCase());
+        if (conflict) {
+            let samePreset = false;
+            try {
+                const existing = JSON.parse(await conflict.read({ format: uxpFormats.utf8 }));
+                samePreset = Boolean(existing?.id) && existing.id === preset.id;
+            } catch (_) {}
+            fileName = samePreset ? (conflict.name || candidate) : `${baseName}_${safePresetFileName(preset.id)}.json`;
+        } else {
+            fileName = candidate;
+        }
+    }
+    const file = await folder.createFile(fileName, { overwrite: true });
     await file.write(JSON.stringify(preset, null, 2), { format: uxpFormats.utf8 });
 }
 
@@ -381,7 +406,7 @@ function mergeUnique(...lists) {
 
 function promptWithLora(prompt, lora, weight) {
     const tag = clean(lora);
-    if (!tag || /[,，]/.test(tag)) return prompt || "";
+    if (isNone(tag) || /[,，]/.test(tag)) return prompt || "";
     const token = `<lora:${tag}:${asNumber(weight, 1, 0, 2)}>`;
     return String(prompt || "").includes(token) ? String(prompt || "") : `${prompt || ""}${prompt ? "," : ""}${token}`;
 }
@@ -404,7 +429,7 @@ function sizeFromLongEdge(width, height, longEdge) {
     return { width: snap(w * scale), height: snap(h * scale) };
 }
 
-function buildForgePayload(params, imageBase64, upload, batchSizeOverride) {
+function buildForgePayload(params, imageBase64, upload, batchSizeOverride, seedOverride) {
     const size = sizeFromLongEdge(upload?.uploadWidth, upload?.uploadHeight, params.resolution);
     const payload = {
         init_images: [imageBase64],
@@ -417,7 +442,7 @@ function buildForgePayload(params, imageBase64, upload, batchSizeOverride) {
         sampler_name: clean(params.sampler) || undefined,
         scheduler: clean(params.scheduler) || undefined,
         cfg_scale: asNumber(params.cfg, 7, 1, 30),
-        seed: asInt(params.seed, -1),
+        seed: seedOverride != null ? asInt(seedOverride, -1) : asInt(params.seed, -1),
         batch_size: asInt(batchSizeOverride ?? params.batch, 1, 1, FORGE_MAX_BATCH_SIZE),
         n_iter: 1,
         override_settings_restore_afterwards: true,
@@ -436,6 +461,7 @@ function buildForgePayload(params, imageBase64, upload, batchSizeOverride) {
             pixel_perfect: true,
             guidance_start: 0,
             guidance_end: 1,
+            save_detected_map: false,
         };
         payload.alwayson_scripts = { ControlNet: { args: [unit] } };
         payload.controlnet_units = [unit];
@@ -448,17 +474,12 @@ function resultUrlsFromForge(data) {
     return images.filter(Boolean).map((raw) => /^data:/i.test(raw) ? raw : `data:image/png;base64,${raw}`);
 }
 
-function batchProgressText(run) {
-    const total = Number(run?.batchImageTotal || run?.batchTotal || 0);
-    if (total <= 1) return "";
-    return `返回 ${Number(run?.batchDone || 0)} 张/共 ${total} 张`;
-}
-
 function runStatusText(run) {
     if (!run) return "暂无任务";
     if (run.status === "running") return run.stageText || "运行中";
     if (run.status === "success") return run.placeStatus === "pending" ? "已完成 · 待回图" : "已完成";
     if (run.status === "cancelled") return "已取消";
+    if (run.status === "warning") return "待确认";
     return "失败";
 }
 
@@ -470,7 +491,7 @@ function SliderRow({ label, value, min, max, step, onChange, parse = Number }) {
     };
     return (
         <div className="rh-param-row rh-param-row--numeric rh-param-row--slider">
-            <div className="rh-param-label-col"><span className="rh-param-name">{label}</span></div>
+            <div className="rh-param-label-col"><span className="rh-param-name" title={label}>{label}</span></div>
             <div className="rh-param-control-col rh-param-control-col--slider">
                 <div className="rh-param-slider-wrapper comfy-param-slider-wrapper">
                     <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(parseValue(e.target.value))} className="xlrh-slider" />
@@ -593,54 +614,104 @@ function ForgeHome({ state, actions }) {
     const progress = latest?.status === "running" ? Number(latest.progress || 0) : 0;
     const statusText = state.connectError || (latest ? runStatusText(latest) : connected ? "已连接" : "请先连接 Forge UI");
     const lowerStatusText = latest || state.connectError ? statusText : (state.message || statusText);
+    const p = state.params || {};
     return (
-        <div className="rh-work comfy-work forge-work">
-            <div className="rh-work-toolbar comfy-toolbar forge-toolbar">
-                <FieldSelect label="预设" value={state.selectedPresetId} displayValue={state.selectedPresetName} options={state.presetOptions} onChange={actions.selectPreset} getItemLabel={actions.getPresetName} getItemTitle={actions.getPresetName} />
-                <ForgeUrlInput value={state.baseUrl} onChange={actions.setBaseUrl} />
-                <button type="button" className="rh-work-btn-primary comfy-connect-btn" onClick={actions.connect} disabled={state.connecting}>
-                    {state.connecting ? "连接中" : "连接"}
-                </button>
-            </div>
-            <div className="rh-run-section">
-                <div className="comfy-run-wrap">
-                    <button className={`rh-run-btn ${state.submitting ? "running" : ""}`} disabled={!connected || state.submitting} onClick={() => actions.run(1)}>
-                        {state.submitting ? <span className="rh-run-btn-spinner" /> : <PlayIcon />}
-                        {state.submitting ? "提交中..." : "开始运行"}
-                    </button>
-                    <div className="comfy-run-multipliers" aria-label="并发提交次数">
-                        {FORGE_REPEAT_OPTIONS.map((count) => (
-                            <button key={count} type="button" className="comfy-run-multiplier-btn" disabled={!connected || state.submitting} onClick={() => actions.run(count)}>
-                                ×{count}
-                            </button>
-                        ))}
+        <div className="rh-work comfy-work forge-work arch3-workbench">
+            {/* Asymmetric Bento Grid (Left Capture + Right Connection & Run Controls) */}
+            <div className="arch3-bento-grid">
+                <div className="arch3-bento-tile arch3-bento-capture">
+                    <div className="arch3-bento-head">
+                        <span className="arch3-bento-label"><IconForgeCamera /><span>主图输入</span></span>
+                        <span className="arch3-bento-count-tag">{p.resolution}px</span>
+                    </div>
+                    <div className="arch3-bento-capture-body">
+                        <RhImagePreviewField
+                            label="主图"
+                            pending={state.pendingUpload}
+                            busy={state.capturing}
+                            onCapture={actions.captureImage}
+                            onClear={actions.clearImage}
+                            minPreviewHeight={116}
+                        />
                     </div>
                 </div>
-                <div className="rh-upload-status-bar">
-                    <div className="rh-status-text">{lowerStatusText}</div>
-                    <div className="rh-progress-bar"><div className="rh-progress-fill" style={{ width: `${running ? progress : 0}%` }} /></div>
+
+                <div className="arch3-bento-right">
+                    <div className="arch3-bento-tile arch3-bento-spec">
+                        <FieldSelect label="预设" value={state.selectedPresetId} displayValue={state.selectedPresetName} options={state.presetOptions} onChange={actions.selectPreset} getItemLabel={actions.getPresetName} getItemTitle={actions.getPresetName} />
+                        <div className="arch3-bento-url-row">
+                            <ForgeUrlInput value={state.baseUrl} onChange={actions.setBaseUrl} />
+                            <button type="button" className="rh-work-btn-primary comfy-connect-btn" onClick={actions.connect} disabled={state.connecting}>
+                                {state.connecting ? "连接中" : "连接"}
+                            </button>
+                        </div>
+                        <div className="arch3-bento-meta-row">
+                            <span>步数 {p.steps} · CFG {p.cfg}</span>
+                            <span className="arch3-bento-meta-val">重绘 {p.denoise}</span>
+                        </div>
+                    </div>
+
+                    <div className="arch3-bento-tile arch3-bento-action">
+                        <div className="arch3-batch-row">
+                            <span className="arch3-bento-meta-row">单批张数 <strong className="arch3-bento-meta-val" style={{ marginLeft: 4 }}>×{p.batch || 1}</strong></span>
+                            <div className="arch3-batch-stepper">
+                                <button type="button" disabled={(p.batch || 1) <= 1} onClick={() => actions.setParam("batch", Math.max(1, (Number(p.batch) || 1) - 1))} title="减少张数">−</button>
+                                <button type="button" disabled={(p.batch || 1) >= 8} onClick={() => actions.setParam("batch", Math.min(8, (Number(p.batch) || 1) + 1))} title="增加张数">+</button>
+                            </div>
+                        </div>
+                        <button className={`rh-run-btn arch3-bento-run-btn ${state.submitting ? "running" : ""}`} disabled={!connected || state.submitting} onClick={() => actions.run(1)}>
+                            {state.submitting ? <span className="rh-run-btn-spinner" /> : <PlayIcon />}
+                            {state.submitting ? "提交中..." : "立即运行"}
+                        </button>
+                        <div className="arch3-repeat-row" aria-label="并发提交次数">
+                            {FORGE_REPEAT_OPTIONS.map((count) => (
+                                <button key={count} type="button" className="arch3-repeat-chip" disabled={!connected || state.submitting} onClick={() => actions.run(count)}>
+                                    连跑 ×{count}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
                 </div>
             </div>
 
+            <div className="arch3-status-strip">
+                <div className="arch3-status-line" title={lowerStatusText}>
+                    <span>{lowerStatusText}</span>
+                    <span className="arch3-bento-meta-val">{connected ? "Forge 在线" : "待连接"}</span>
+                </div>
+                <div className="rh-progress-bar"><div className="rh-progress-fill" style={{ width: `${running ? progress : 0}%` }} /></div>
+            </div>
+
             <div className="rh-work-cards">
-                <ForgeCaptureCard pending={state.pendingUpload} busy={state.capturing} onCapture={actions.captureImage} onClear={actions.clearImage} />
+                <ForgePromptCard state={state} actions={actions} />
                 <ForgeParamCard state={state} actions={actions} />
-                <ForgeQueueCard runs={state.queueRuns} onDismiss={actions.dismissQueueRun} onRetryPlace={actions.retryQueuePlace} />
+                <ForgeQueueCard runs={state.queueRuns} onDismiss={actions.dismissQueueRun} onRetryPlace={actions.retryQueuePlace} onTruncate={actions.truncateQueueRun} />
             </div>
         </div>
     );
 }
 
-function ForgeCaptureCard({ pending, busy, onCapture, onClear }) {
-    const [open, setOpen] = useState(true);
+function ForgePromptCard({ state, actions }) {
+    const [open, setOpen] = useState(false);
+    const p = state.params;
     return (
-        <div className={`xlrh-card rh-capture-card ${!open ? "is-collapsed" : ""}`}>
+        <div className={`xlrh-card rh-prompt-card ${!open ? "is-collapsed" : ""}`}>
             <div className="card-header" onClick={() => setOpen((v) => !v)}>
-                <span className="header-title"><span className="title-icon">📷</span>捕获图像</span>
+                <span className="header-title"><span className="title-icon"><IconForgeSparkle /></span><span>提示词与翻译</span></span>
                 <div className={`collapse-arrow ${open ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
             </div>
             <div className={`card-content ${!open ? "collapsed" : ""}`}>
-                <RhImagePreviewField label="图 1" pending={pending} busy={busy} onCapture={onCapture} onClear={onClear} />
+                <div className="rh-param-card-stack"><div className="rh-work-fields rh-param-fields forge-param-fields">
+                    <div className="rh-param-row">
+                        <div className="rh-param-meta"><span className="rh-param-name">正向提示词</span></div>
+                        <RhParamAutoGrowTextarea className="rh-param-textarea rh-param-textarea-autogrow" value={p.positivePrompt} onChange={(v) => actions.setParam("positivePrompt", v)} />
+                    </div>
+                    <div className="rh-param-row">
+                        <div className="rh-param-meta"><span className="rh-param-name">反向提示词</span></div>
+                        <RhParamAutoGrowTextarea className="rh-param-textarea rh-param-textarea-autogrow" value={p.negativePrompt} onChange={(v) => actions.setParam("negativePrompt", v)} />
+                    </div>
+                    <ForgePromptTranslator actions={actions} />
+                </div></div>
             </div>
         </div>
     );
@@ -658,7 +729,7 @@ function ForgeParamCard({ state, actions }) {
     return (
         <div className={`xlrh-card rh-param-card ${!open ? "is-collapsed" : ""}`}>
             <div className="card-header" onClick={() => setOpen((v) => !v)}>
-                <span className="header-title"><span className="title-icon">⚙</span>参数设置</span>
+                <span className="header-title"><span className="title-icon"><IconForgeSliders /></span><span>模型与高级参数</span></span>
                 <div className={`collapse-arrow ${open ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
             </div>
             <div className={`card-content ${!open ? "collapsed" : ""}`}>
@@ -685,15 +756,6 @@ function ForgeParamCard({ state, actions }) {
                     <FieldSelect label="CN预处理" value={p.controlNetModule || NONE_VALUE} options={cnModuleOptions} onChange={(v) => actions.setParam("controlNetModule", v === NONE_VALUE ? "" : v)} />
                     <FieldSelect label="CN模型" value={p.controlNetModel || NONE_VALUE} options={cnModelOptions} onChange={(v) => actions.setParam("controlNetModel", v === NONE_VALUE ? "" : v)} />
                     <SliderRow label="CN权重" value={p.controlNetWeight} min={0} max={2} step={0.05} parse={parseFloat} onChange={(v) => actions.setParam("controlNetWeight", v)} />
-                    <div className="rh-param-row">
-                        <div className="rh-param-meta"><span className="rh-param-name">正向提示词</span></div>
-                        <RhParamAutoGrowTextarea className="rh-param-textarea rh-param-textarea-autogrow" value={p.positivePrompt} onChange={(v) => actions.setParam("positivePrompt", v)} />
-                    </div>
-                    <div className="rh-param-row">
-                        <div className="rh-param-meta"><span className="rh-param-name">反向提示词</span></div>
-                        <RhParamAutoGrowTextarea className="rh-param-textarea rh-param-textarea-autogrow" value={p.negativePrompt} onChange={(v) => actions.setParam("negativePrompt", v)} />
-                    </div>
-                    <ForgePromptTranslator actions={actions} />
                 </div></div>
             </div>
         </div>
@@ -727,8 +789,9 @@ function ForgePromptTranslator({ actions }) {
     );
 }
 
-function ForgePresetManagerCard({ state, actions }) {
-    const saveDialog = state.presetSaveOpen ? (
+function ForgePresetSaveDialog({ state, actions }) {
+    if (!state.presetSaveOpen) return null;
+    const dialog = (
         <div className="xl-popup-overlay" onClick={actions.closePresetSaveDialog}>
             <div className="xl-popup-dialog forge-preset-save-dialog" role="dialog" aria-modal="true" aria-label="保存 Forge 预设" onClick={(e) => e.stopPropagation()}>
                 <div className="xl-popup-title">保存 Forge 预设</div>
@@ -744,16 +807,18 @@ function ForgePresetManagerCard({ state, actions }) {
                 </div>
             </div>
         </div>
-    ) : null;
+    );
+    return typeof document !== "undefined" && document.body ? createPortal(dialog, document.body) : dialog;
+}
 
+function ForgePresetManagerCard({ state, actions }) {
     return (
-        <SettingsCard cardClass="forge-preset-manager-card" icon="▾" title="预设管理" defaultOpen>
+        <SettingsCard cardClass="forge-preset-manager-card" icon={<IconSettingPreset />} title="预设管理" defaultOpen>
             <div className="forge-preset-manager-stack">
                 <FieldSelect label={`预设 (${state.presetOptions.length})`} value={state.selectedPresetId} displayValue={state.selectedPresetName} options={state.presetOptions} onChange={actions.selectPreset} getItemLabel={actions.getPresetName} getItemTitle={actions.getPresetName} canDeleteItem={actions.canDeletePreset} onDeleteItem={actions.deletePreset} deleteItemLabel="×" />
                 <button type="button" className="forge-preset-manager-btn" onClick={actions.openPresetSaveDialog}>保存</button>
                 <button type="button" className="forge-preset-manager-btn" onClick={actions.openUserPresetFolder}>打开文件夹</button>
             </div>
-            {saveDialog && typeof document !== "undefined" && document.body ? createPortal(saveDialog, document.body) : saveDialog}
         </SettingsCard>
     );
 }
@@ -775,42 +840,66 @@ async function copyTextToClipboard(text) {
     textarea.remove();
 }
 
-function ForgeQueueCard({ runs, onDismiss, onRetryPlace }) {
+function ForgeQueueCard({ runs, onDismiss, onRetryPlace, onTruncate }) {
     const [open, setOpen] = useState(true);
+    const [showDetailList, setShowDetailList] = useState(true);
     const [copyState, setCopyState] = useState({ id: "", status: "" });
     return (
         <div className={`xlrh-card rh-queue-card ${!open ? "is-collapsed" : ""}`}>
             <div className="card-header" onClick={() => setOpen((v) => !v)}>
-                <span className="header-title"><span className="title-icon">📋</span>任务队列 {runs.length > 0 ? `(${runs.length})` : ""}</span>
+                <span className="header-title"><span className="title-icon"><IconForgeLayers /></span><span>实时胶片流与队列 {runs.length > 0 ? `(${runs.length})` : ""}</span></span>
+                {runs.length > 0 && (
+                    <button
+                        type="button"
+                        className="arch3-detail-toggle"
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            setOpen(true);
+                            setShowDetailList((v) => !v);
+                        }}
+                    >
+                        {showDetailList ? "收起明细" : "展开明细"}
+                    </button>
+                )}
                 <div className={`collapse-arrow ${open ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
             </div>
             <div className={`card-content ${!open ? "collapsed" : ""}`}>
-                <div className="rh-task-queue">
-                    {runs.length === 0 ? <div className="rh-task-empty">暂无任务</div> : runs.map((run) => {
-                        const platform = run.platform || "forge";
+                <Arch3TaskFilmstrip
+                    runs={runs}
+                    defaultPlatform="forge"
+                    onRetryPlace={onRetryPlace}
+                    onDismiss={onDismiss}
+                />
+                <div className={`rh-task-queue ${runs.length > 0 && !showDetailList ? "is-hidden" : ""}`}>
+                    {runs.length === 0 ? <div className="rh-task-empty">暂无任务 · 点击上方「立即运行」开始执行</div> : runs.map((run) => {
+                        const platform = taskRunPlatform(run, "forge");
                         const isRhRun = platform === "runninghub";
-                        const isComfyRun = platform === "comfy";
-                        const isBananaRun = platform === "banana";
-                        const platformLabel = isRhRun ? "RunningHub" : isComfyRun ? "Comfy UI" : isBananaRun ? "Banana" : "Forge UI";
-                        const snap = run.snapshot && typeof run.snapshot === "object" ? run.snapshot : null;
-                        const uploadsForPreview = isRhRun ? snap?.pendingUploads : run.pendingUploads;
-                        const previewBase64 = Object.values(uploadsForPreview || {}).find((u) => u?.previewBase64)?.previewBase64;
-                        const taskName = isRhRun ? (snap?.appMetaName || run.presetName || "RunningHub") : isComfyRun ? (run.workflowName || "Comfy UI") : isBananaRun ? (`${run.provider || "Banana"} · ${run.model || "Banana"}`) : (run.presetName || "Forge UI");
-                        const submitTime = new Date(run.startTime);
-                        const timeStr = `${submitTime.getHours().toString().padStart(2, "0")}:${submitTime.getMinutes().toString().padStart(2, "0")}`;
-                        const elapsed = run.elapsedSec || 0;
-                        const elapsedStr = elapsed < 60 ? `${elapsed.toFixed(1)}秒` : `${Math.floor(elapsed / 60)}分${Math.round(elapsed % 60)}秒`;
-                        const statusClass = run.status === "running" ? "running" : run.status === "success" ? "success" : run.status === "cancelled" ? "warning" : "error";
-                        const hasPendingPlace = run.placeStatus === "pending";
+                        const platformLabel = taskRunPlatformLabel(platform);
+                        const previewBase64 = taskRunPreviewBase64(run, platform);
+                        const taskName = taskRunTitle(run, platform);
+                        const timeStr = taskRunSubmitTime(run);
+                        const elapsedStr = taskRunElapsedText(run);
+                        const statusClass = taskRunStatusClass(run, { cancelledClass: "warning" });
+                        const hasPendingPlace = run.status !== "running" && run.placeStatus === "pending";
+                        const canTruncate = taskRunCanTruncate(run, platform);
+                        const truncateReady = Number(run.readyImageCount || 0) > 0;
                         const statusText = run.status === "running" ? "运行中" : runStatusText(run);
-                        const batchLine = !isRhRun ? batchProgressText(run) : "";
-                        const stageLine = run.stageText && run.stageText !== statusText ? run.stageText : "";
-                        const canCopyError = run.status === "error" && stageLine;
+                        const batchLine = !isRhRun ? taskRunBatchText(run) : "";
+                        const rawErrFromDetail = Array.isArray(run.resultDetail?.errors) && run.resultDetail.errors[0]
+                            ? run.resultDetail.errors[0]
+                            : (run.resultDetail?.message || run.message || "");
+                        const rawStageLine = run.status === "error" || run.status === "warning"
+                            ? String(rawErrFromDetail || (run.stageText && run.stageText !== statusText ? run.stageText : "")).trim()
+                            : (run.stageText && run.stageText !== statusText ? String(run.stageText).trim() : "");
+                        const stageLine = run.status === "error" || run.status === "warning"
+                            ? taskQueueErrorText(rawStageLine)
+                            : rawStageLine;
+                        const canCopyError = run.status === "error" && rawStageLine;
                         const copyLabel = copyState.id === run.id && copyState.status ? copyState.status : "复制";
                         const handleCopyError = async (event) => {
                             event.stopPropagation();
                             try {
-                                await copyTextToClipboard(stageLine);
+                                await copyTextToClipboard(rawStageLine);
                                 setCopyState({ id: run.id, status: "已复制" });
                             } catch (_) {
                                 setCopyState({ id: run.id, status: "失败" });
@@ -818,16 +907,17 @@ function ForgeQueueCard({ runs, onDismiss, onRetryPlace }) {
                             setTimeout(() => setCopyState((current) => current.id === run.id ? { id: "", status: "" } : current), 1200);
                         };
                         return (
-                            <div key={run.id} className="rh-task-item">
+                            <div key={run.id} className={`rh-task-item is-${statusClass}`}>
                                 <TaskPreviewThumb src={previewBase64} title="查看任务大图" />
                                 <div className="rh-task-status-wrapper"><div className={`rh-task-status ${statusClass}`} /></div>
                                 <div className="rh-task-info">
                                     <div className="rh-task-name">{taskName}</div>
                                     <div className="rh-task-meta"><span className={`rh-task-platform-badge rh-task-platform-badge--${platform}`}>{platformLabel}</span><span className="rh-task-time">{timeStr} 提交</span><span className="rh-task-duration">{elapsedStr}</span></div>
-                                    <div className="rh-task-progress">{statusText}{batchLine && <span className="rh-task-stage" title={batchLine}>{batchLine}</span>}{stageLine && <span className="rh-task-stage" title={stageLine}>{stageLine}</span>}</div>
+                                    <div className="rh-task-progress">{statusText}{batchLine && <span className="rh-task-stage" title={batchLine}>{batchLine}</span>}{stageLine && <span className="rh-task-stage" title={rawStageLine || stageLine}>{stageLine}</span>}</div>
                                 </div>
                                 <div className="rh-task-actions">
-                                    {canCopyError && <button className="rh-task-copy" onClick={handleCopyError} title={stageLine}>{copyLabel}</button>}
+                                    {canTruncate && <button className="rh-task-truncate" disabled={!truncateReady} onClick={(e) => { e.stopPropagation(); onTruncate(platform, run.id); }} title={truncateReady ? `提前截断并回传当前 ${run.readyImageCount} 张图片` : "等待首张图片完成"}>截断回图</button>}
+                                    {canCopyError && <button className="rh-task-copy" onClick={handleCopyError} title={rawStageLine}>{copyLabel}</button>}
                                     {hasPendingPlace && <button className="rh-task-retry" onClick={(e) => { e.stopPropagation(); onRetryPlace(platform, run.id); }} title="贴回图片">↩</button>}
                                     <button className="rh-task-close" onClick={(e) => { e.stopPropagation(); onDismiss(platform, run.id); }} title="关闭任务">×</button>
                                 </div>
@@ -848,6 +938,7 @@ export function ForgeShell({
     sharedTaskRuns,
     onDismissSharedRun,
     onRetrySharedPlace,
+    onTruncateSharedRun,
     onRegisterTaskActions,
 }) {
     const { pushStatus } = sharedSettings;
@@ -878,14 +969,22 @@ export function ForgeShell({
     const [runs, setRuns] = useState([]);
     const [submitting, setSubmitting] = useState(false);
     const submittingRef = useRef(false);
+    const pendingUploadRef = useRef(pendingUpload);
     const runCancelRefs = useRef({});
     const runAbortRefs = useRef({});
+    const runReleaseRefs = useRef({});
+    const interruptedRunIdsRef = useRef(new Set());
     const autoPlaceQueueRef = useRef(Promise.resolve());
     const taskRunsForQueue = Array.isArray(sharedTaskRuns) ? sharedTaskRuns : runs;
+    const hasRunningRuns = useMemo(() => runs.some((run) => run.status === "running"), [runs]);
 
     useEffect(() => {
         setParams((prev) => ({ ...makeDefaultParams(selectedPreset), ...(prev && typeof prev === "object" ? prev : {}), batch: 1 }));
     }, []);
+
+    useEffect(() => {
+        if (activeProduct === "forge") setCurrentPage("home");
+    }, [activeProduct]);
 
     useEffect(() => {
         onRunsChange?.(runs);
@@ -914,16 +1013,17 @@ export function ForgeShell({
     }, [allPresets, selectedPresetId, setParams, setSelectedPresetId]);
 
     useEffect(() => {
+        if (!hasRunningRuns) return undefined;
         const timer = setInterval(() => {
             setRuns((prev) => prev.map((run) => run.status === "running" ? { ...run, elapsedSec: elapsedSeconds(run.startTime) } : run));
         }, 500);
         return () => clearInterval(timer);
-    }, []);
+    }, [hasRunningRuns]);
 
     useEffect(() => {
         const prune = () => setRuns((prev) => pruneCompletedRhRuns(prev));
         prune();
-        const timer = setInterval(prune, 1000);
+        const timer = setInterval(prune, 15000);
         return () => clearInterval(timer);
     }, []);
 
@@ -931,8 +1031,31 @@ export function ForgeShell({
     const selectedPresetName = selectedPreset?.name || "选择预设";
 
     const updateRun = useCallback((id, patch) => {
-        setRuns((prev) => prev.map((run) => run.id === id ? { ...run, ...patch, elapsedSec: elapsedSeconds(run.startTime) } : run));
+        setRuns((prev) => prev.map((run) => {
+            if (run.id !== id) return run;
+            const nextStatus = patch?.status ?? run.status;
+            const nextElapsed = nextStatus === "running"
+                ? elapsedSeconds(run.startTime)
+                : (patch?.elapsedSec ?? run.elapsedSec ?? elapsedSeconds(run.startTime));
+            return { ...run, ...patch, elapsedSec: nextElapsed };
+        }));
     }, []);
+
+    const interruptForgeOnce = useCallback((runId, targetBaseUrl) => {
+        const id = String(runId || "").trim();
+        const dedupeKey = `${String(targetBaseUrl || "").trim()}::${id}`;
+        if (!id || interruptedRunIdsRef.current.has(dedupeKey)) return;
+        interruptedRunIdsRef.current.add(dedupeKey);
+        if (interruptedRunIdsRef.current.size > 500) {
+            const first = interruptedRunIdsRef.current.values().next().value;
+            if (first !== undefined) interruptedRunIdsRef.current.delete(first);
+        }
+        interruptForge(targetBaseUrl).catch(() => {});
+    }, []);
+
+    useEffect(() => {
+        pendingUploadRef.current = pendingUpload;
+    }, [pendingUpload]);
 
     const refreshRemoteOptions = useCallback(async (targetBaseUrl = baseUrl) => {
         const url = normalizeForgeBaseUrl(targetBaseUrl);
@@ -1005,10 +1128,20 @@ export function ForgeShell({
     const commitPresetSave = useCallback(async () => {
         const name = clean(presetSaveName);
         if (!name) return pushStatus("请先输入预设名称", 2500);
-        const id = selectedPreset?.source === "user" ? selectedPreset.id : `${FORGE_USER_PRESET_PREFIX}${Date.now()}`;
+        const updatingSameUserPreset = selectedPreset?.source === "user" && clean(selectedPreset.name) === name;
+        const id = updatingSameUserPreset
+            ? selectedPreset.id
+            : `${FORGE_USER_PRESET_PREFIX}${Date.now()}`;
         setPresetSaving(true);
         try {
-            await saveForgeUserPreset({ id, name, category: "user", source: "user", data: paramsToPresetData(params) });
+            await saveForgeUserPreset({
+                id,
+                name,
+                category: "user",
+                source: "user",
+                ...(updatingSameUserPreset && selectedPreset.fileName ? { fileName: selectedPreset.fileName } : {}),
+                data: paramsToPresetData(params),
+            });
             const loaded = await loadForgeUserPresets();
             setUserPresets(loaded);
             setSelectedPresetId(id);
@@ -1112,7 +1245,8 @@ export function ForgeShell({
         const shouldCapture = await confirmCaptureSelection({
             mode: "canvas",
             clearCapture: () => {
-                releaseUploadRecord(pendingUpload);
+                releaseUploadRecord(pendingUploadRef.current);
+                pendingUploadRef.current = null;
                 setPendingUpload(null);
             },
         });
@@ -1120,10 +1254,14 @@ export function ForgeShell({
         setCapturing(true);
         try {
             pushStatus("Forge 正在捕获图像...", 0);
-            releaseUploadRecord(pendingUpload);
+            const previousUpload = pendingUploadRef.current;
             const capture = await doForgeFullCapture(sharedSettings.uploadLongEdgeMax, sharedSettings.uploadImageFormat);
-            const record = uploadRecordFromCapture(capture, pendingUpload);
+            const record = uploadRecordFromCapture(capture, previousUpload);
             if (!record) throw new Error("未获取到图像");
+            if (previousUpload?.uploadSessionId && previousUpload.uploadSessionId !== record.uploadSessionId) {
+                releaseUploadRecord(previousUpload);
+            }
+            pendingUploadRef.current = record;
             setPendingUpload(record);
             pushStatus("Forge 图像捕获成功", 3000);
         } catch (error) {
@@ -1131,12 +1269,13 @@ export function ForgeShell({
         } finally {
             setCapturing(false);
         }
-    }, [confirmCaptureSelection, pendingUpload, pushStatus, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax]);
+    }, [confirmCaptureSelection, pushStatus, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax]);
 
     const clearImage = useCallback(() => {
-        releaseUploadRecord(pendingUpload);
+        releaseUploadRecord(pendingUploadRef.current);
+        pendingUploadRef.current = null;
         setPendingUpload(null);
-    }, [pendingUpload]);
+    }, []);
 
     const enqueueAutoPlace = useCallback((savedFileNames, groupName, bounds, placeToken, docId, options = {}) => {
         const prev = autoPlaceQueueRef.current.catch(() => {});
@@ -1168,8 +1307,9 @@ export function ForgeShell({
         const abortController = typeof AbortController !== "undefined" ? new AbortController() : null;
         if (abortController) runAbortRefs.current[runId] = abortController;
         runCancelRefs.current[runId] = false;
-        const initialUpload = pendingUpload;
-        setRuns((prev) => [...prev, { id: runId, status: "running", progress: 0, stageText: "准备中", startTime, elapsedSec: 0, presetName: selectedPresetName, pendingUploads: initialUpload ? { main: initialUpload } : {}, batchTotal: requestCount, batchImageTotal: targetImageTotal, batchDone: 0 }]);
+        runReleaseRefs.current[runId] = releaseSubmitLock;
+        const initialUpload = pendingUploadRef.current;
+        setRuns((prev) => [...prev, { id: runId, status: "running", progress: 0, stageText: "准备中", startTime, elapsedSec: 0, baseUrl: url, presetName: selectedPresetName, pendingUploads: compactPendingUploadsForTaskPreview(initialUpload ? { main: initialUpload } : {}), batchTotal: requestCount, batchImageTotal: targetImageTotal, batchDone: 0 }]);
         const isCancelled = () => runCancelRefs.current[runId] === true || abortController?.signal?.aborted;
         const throwIfCancelled = () => {
             if (isCancelled()) throw new Error("已取消");
@@ -1180,23 +1320,39 @@ export function ForgeShell({
         let batchImageTotal = targetImageTotal;
         let hadPlaceFailure = false;
         let uploadForRun = initialUpload;
+        let capturedInRun = false;
         try {
             updateRun(runId, { stageText: "检查 Forge 连接", progress: 2 });
             await testForgeConnection(url);
             throwIfCancelled();
-            const placeContext = await recordForgePlaceContext();
-            updateRun(runId, { stageText: "截取主图", progress: 8 });
-            const capture = await doForgeFullCapture(sharedSettings.uploadLongEdgeMax, sharedSettings.uploadImageFormat);
-            uploadForRun = uploadRecordFromCapture(capture, uploadForRun);
-            if (!uploadForRun) throw new Error("图像截取失败");
-            setPendingUpload(uploadForRun);
-            updateRun(runId, { pendingUploads: { main: uploadForRun }, progress: 14 });
+            let placeContext = normalizePlaceContext({ docId: uploadForRun?.docId, bounds: uploadForRun?.bounds });
+            if (!hasForgeUploadSource(uploadForRun)) {
+                updateRun(runId, { stageText: "截取主图", progress: 8 });
+                const capture = await doForgeFullCapture(sharedSettings.uploadLongEdgeMax, sharedSettings.uploadImageFormat);
+                uploadForRun = uploadRecordFromCapture(capture, uploadForRun);
+                capturedInRun = true;
+            }
+            placeContext = normalizePlaceContext({ docId: uploadForRun?.docId, bounds: uploadForRun?.bounds }) || placeContext || await recordForgePlaceContext();
+            if (!hasForgeUploadSource(uploadForRun)) throw new Error("图像截取失败");
             throwIfCancelled();
             updateRun(runId, { stageText: "准备图片", progress: 20 });
-            const imageBase64 = await uploadRecordToBase64(uploadForRun);
+            const preMaterializeSessionId = String(uploadForRun?.uploadSessionId || "").trim();
+            uploadForRun = await materializeForgeUploadRecord(uploadForRun);
+            setPendingUpload((current) => {
+                const stillSame = current === initialUpload
+                    || (preMaterializeSessionId && String(current?.uploadSessionId || "").trim() === preMaterializeSessionId);
+                if (!stillSame) return current;
+                pendingUploadRef.current = uploadForRun;
+                return uploadForRun;
+            });
+            updateRun(runId, { pendingUploads: compactPendingUploadsForTaskPreview({ main: uploadForRun }), progress: 20 });
+            const imageBase64 = String(uploadForRun?.base64 || "");
             if (!imageBase64) throw new Error("图像编码失败");
             const token = getEffectiveResultFolderToken(RESULT_WORKBENCH_FORGE);
-            let folder = token ? await uxpFs.getEntryForPersistentToken(token) : null;
+            let folder = null;
+            if (token) {
+                try { folder = await uxpFs.getEntryForPersistentToken(token); } catch (_) { folder = null; }
+            }
             let placeToken = token;
             if (!folder) {
                 folder = await getTempResultFolder();
@@ -1204,31 +1360,47 @@ export function ForgeShell({
             }
             if (!folder || !placeToken) throw new Error("无法访问回图缓存");
             updateRun(runId, { stageText: repeats > 1 ? `并发提交 ${targetImageTotal} 张` : "提交 Forge", progress: 30 });
+            let progressStopped = false;
             const progressTimer = setInterval(() => {
+                if (progressStopped || isCancelled()) return;
                 getForgeProgress(url).then((progress) => {
+                    if (progressStopped || isCancelled()) return;
                     const pct = Math.max(35, Math.min(88, 35 + Math.round(Number(progress?.progress || 0) * 45)));
-                    updateRun(runId, { progress: pct, stageText: repeats > 1 ? "Forge 执行中" : "生成中" });
+                    setRuns((prev) => prev.map((item) => (
+                        item.id === runId && item.status === "running"
+                            ? { ...item, progress: pct, stageText: repeats > 1 ? "Forge 执行中" : "生成中", elapsedSec: elapsedSeconds(item.startTime) }
+                            : item
+                    )));
                 }).catch(() => {});
             }, 2000);
             releaseSubmitLock();
             const results = [];
+            const baseSeed = asInt(params.seed, -1);
+            let generatedSeedOffset = 0;
             try {
                 for (let index = 0; index < requestBatchSizes.length; index += 1) {
                     throwIfCancelled();
                     const expected = requestBatchSizes[index];
                     try {
-                        let urls = resultUrlsFromForge(await runForgeImg2Img(url, buildForgePayload(params, imageBase64, uploadForRun, expected), abortController?.signal));
+                        const chunkSeed = baseSeed >= 0 ? baseSeed + generatedSeedOffset : undefined;
+                        let urls = resultUrlsFromForge(await runForgeImg2Img(url, buildForgePayload(params, imageBase64, uploadForRun, expected, chunkSeed), abortController?.signal));
+                        generatedSeedOffset += Math.max(urls.length, 1);
                         for (let missing = urls.length; missing < expected; missing += 1) {
                             throwIfCancelled();
-                            const extra = await runForgeImg2Img(url, buildForgePayload(params, imageBase64, uploadForRun, 1), abortController?.signal);
+                            const retrySeed = baseSeed >= 0 ? baseSeed + generatedSeedOffset : undefined;
+                            generatedSeedOffset += 1;
+                            const extra = await runForgeImg2Img(url, buildForgePayload(params, imageBase64, uploadForRun, 1, retrySeed), abortController?.signal);
                             urls = urls.concat(resultUrlsFromForge(extra));
                         }
                         results.push({ index, urls, expected });
                     } catch (error) {
+                        if (isCancelled()) throw error;
+                        generatedSeedOffset += expected;
                         results.push({ index, error, expected });
                     }
                 }
             } finally {
+                progressStopped = true;
                 clearInterval(progressTimer);
             }
             let completed = 0;
@@ -1246,6 +1418,7 @@ export function ForgeShell({
                 updateRun(runId, { batchImageTotal, stageText: repeats > 1 ? `保存回图 ${completed}/${requestCount}` : "保存回图", progress: Math.min(94, 70 + Math.round(completed * 20 / requestCount)) });
                 const savedFileNames = [];
                 for (let i = 0; i < urls.length; i += 1) {
+                    throwIfCancelled();
                     const saved = await saveImageWithBounds(folder, urls[i], savedAll.length + i + 1, {
                         bounds: placeContext?.bounds ?? null,
                         docId: placeContext?.docId ?? null,
@@ -1254,12 +1427,14 @@ export function ForgeShell({
                     });
                     savedFileNames.push(saved.fileName);
                 }
+                throwIfCancelled();
                 savedAll.push(...savedFileNames);
                 notifyResultFilesChanged({ folderToken: placeToken });
                 const autoReturnOn = readAutoReturnEnabled();
                 const concurrentGroupOn = readConcurrentReturnGroupEnabled();
+                const multiOutputGroupFlag = targetImageTotal > 1 ? concurrentGroupOn : true;
                 const pendingForRun = pendingPlaceFileNames.concat(groupedAutoPlaceFileNames, savedFileNames);
-                updateRun(runId, { batchDone: savedAll.length, batchImageTotal, placeSavedFileNames: pendingForRun, placeBounds: placeContext?.bounds ?? null, placeToken, placeDocId: placeContext?.docId ?? null, placeGroupName: `${selectedPresetName || "Forge UI"} 生成`, placeGroupEnabled: repeats > 1 ? concurrentGroupOn : true });
+                updateRun(runId, { batchDone: savedAll.length, batchImageTotal, placeSavedFileNames: pendingForRun, placeBounds: placeContext?.bounds ?? null, placeToken, placeDocId: placeContext?.docId ?? null, placeGroupName: `${selectedPresetName || "Forge UI"} 生成`, placeGroupEnabled: multiOutputGroupFlag });
                 if (!autoReturnOn) {
                     pendingPlaceFileNames.push(...savedFileNames);
                     updateRun(runId, { placeStatus: "pending", placeSavedFileNames: pendingPlaceFileNames.slice() });
@@ -1267,13 +1442,16 @@ export function ForgeShell({
                 }
                 if (repeats > 1) {
                     groupedAutoPlaceFileNames.push(...savedFileNames);
-                    updateRun(runId, { placeStatus: "pending", placeSavedFileNames: pendingPlaceFileNames.concat(groupedAutoPlaceFileNames) });
+                    updateRun(runId, { placeSavedFileNames: pendingPlaceFileNames.concat(groupedAutoPlaceFileNames) });
                     continue;
                 }
                 try {
-                    await enqueueAutoPlace(savedFileNames, `${selectedPresetName || "Forge UI"} 生成`, placeContext?.bounds ?? null, placeToken, placeContext?.docId ?? null);
+                    throwIfCancelled();
+                    await enqueueAutoPlace(savedFileNames, `${selectedPresetName || "Forge UI"} 生成`, placeContext?.bounds ?? null, placeToken, placeContext?.docId ?? null, { group: multiOutputGroupFlag });
+                    throwIfCancelled();
                     updateRun(runId, { placeStatus: pendingPlaceFileNames.length > 0 ? "pending" : "placed" });
                 } catch (error) {
+                    if (runCancelRefs.current[runId] === true || abortController?.signal?.aborted || String(error?.message || "") === "已取消") throw error;
                     hadPlaceFailure = true;
                     if (error?.canRetry) {
                         pendingPlaceFileNames.push(...savedFileNames);
@@ -1283,18 +1461,22 @@ export function ForgeShell({
                     }
                 }
             }
+            throwIfCancelled();
             if (savedAll.length === 0 && itemFailures.length > 0) {
                 throw new Error(itemFailures[0]?.message || "Forge 批量任务全部失败");
             }
             const finalAutoReturnOn = readAutoReturnEnabled();
             const finalConcurrentGroupOn = readConcurrentReturnGroupEnabled();
             if (finalAutoReturnOn && repeats > 1 && groupedAutoPlaceFileNames.length > 0) {
+                throwIfCancelled();
                 updateRun(runId, { stageText: "回传到 PS", progress: 95, placeSavedFileNames: pendingPlaceFileNames.concat(groupedAutoPlaceFileNames) });
                 try {
                     await enqueueAutoPlace(groupedAutoPlaceFileNames.slice(), `${selectedPresetName || "Forge UI"} 生成`, placeContext?.bounds ?? null, placeToken, placeContext?.docId ?? null, { group: finalConcurrentGroupOn });
+                    throwIfCancelled();
                     groupedAutoPlaceFileNames.length = 0;
                     updateRun(runId, { placeStatus: pendingPlaceFileNames.length > 0 ? "pending" : "placed", placeSavedFileNames: pendingPlaceFileNames.slice() });
                 } catch (error) {
+                    if (runCancelRefs.current[runId] === true || abortController?.signal?.aborted || String(error?.message || "") === "已取消") throw error;
                     const canRetry = error && typeof error === "object" && error.canRetry === true;
                     hadPlaceFailure = true;
                     if (canRetry) {
@@ -1302,13 +1484,20 @@ export function ForgeShell({
                         groupedAutoPlaceFileNames.length = 0;
                         updateRun(runId, { placeStatus: "pending", placeError: error.reason, placeSavedFileNames: pendingPlaceFileNames.slice() });
                     } else {
+                        groupedAutoPlaceFileNames.length = 0;
                         updateRun(runId, { placeStatus: pendingPlaceFileNames.length > 0 ? "pending" : "failed", placeError: error?.reason || error?.message || String(error) });
                     }
                 }
             }
+            if (groupedAutoPlaceFileNames.length > 0) {
+                pendingPlaceFileNames.push(...groupedAutoPlaceFileNames);
+                groupedAutoPlaceFileNames.length = 0;
+                updateRun(runId, { placeStatus: "pending", placeError: "", placeSavedFileNames: pendingPlaceFileNames.slice() });
+            }
             const placePatch = pendingPlaceFileNames.length > 0
-                ? { placeStatus: "pending", placeSavedFileNames: pendingPlaceFileNames.slice(), placeBounds: placeContext?.bounds ?? null, placeToken, placeDocId: placeContext?.docId ?? null, placeGroupName: `${selectedPresetName || "Forge UI"} 生成`, placeGroupEnabled: repeats > 1 ? finalConcurrentGroupOn : true }
+                ? { placeStatus: "pending", placeSavedFileNames: pendingPlaceFileNames.slice(), placeBounds: placeContext?.bounds ?? null, placeToken, placeDocId: placeContext?.docId ?? null, placeGroupName: `${selectedPresetName || "Forge UI"} 生成`, placeGroupEnabled: targetImageTotal > 1 ? finalConcurrentGroupOn : true }
                 : { placeStatus: finalAutoReturnOn ? (hadPlaceFailure ? "failed" : "placed") : "pending" };
+            throwIfCancelled();
             updateRun(runId, { status: "success", progress: 100, stageText: "已完成", completedAt: Date.now(), batchDone: savedAll.length, batchImageTotal, ...placePatch });
             pushStatus(finalAutoReturnOn
                 ? `Forge 已完成并保存 ${savedAll.length} 张${itemFailures.length > 0 ? `，${itemFailures.length} 个任务失败` : ""}`
@@ -1318,7 +1507,7 @@ export function ForgeShell({
             const msg = error?.message || String(error);
             const cancelled = runCancelRefs.current[runId] === true;
             abortController?.abort?.();
-            if (cancelled) interruptForge(url).catch(() => {});
+            if (cancelled) interruptForgeOnce(runId, url);
             updateRun(runId, { status: cancelled ? "cancelled" : "error", progress: 100, stageText: msg, completedAt: Date.now() });
             if (cancelled) pushStatus("Forge 任务已取消", 3000);
             else {
@@ -1326,24 +1515,33 @@ export function ForgeShell({
                 pushStatus(`Forge 运行失败：${msg}`, 7000);
             }
         } finally {
+            if (uploadForRun?.uploadSessionId && (capturedInRun || pendingUploadRef.current?.uploadSessionId !== uploadForRun.uploadSessionId)) {
+                releaseUploadRecord(uploadForRun);
+            }
             delete runAbortRefs.current[runId];
             delete runCancelRefs.current[runId];
+            delete runReleaseRefs.current[runId];
             releaseSubmitLock();
         }
-    }, [baseUrl, connected, enqueueAutoPlace, params, pendingUpload, pushStatus, selectedPresetName, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax, sharedSettings.successSoundFile, sharedSettings.failSoundFile, updateRun]);
+    }, [baseUrl, connected, enqueueAutoPlace, interruptForgeOnce, params, pushStatus, selectedPresetName, sharedSettings.uploadImageFormat, sharedSettings.uploadLongEdgeMax, sharedSettings.successSoundFile, sharedSettings.failSoundFile, updateRun]);
 
     const dismissRun = useCallback((id) => {
         const runItem = runs.find((run) => run.id === id);
         if (runItem?.status === "running") runCancelRefs.current[id] = true;
         runAbortRefs.current[id]?.abort?.();
+        runReleaseRefs.current[id]?.();
         delete runAbortRefs.current[id];
-        if (runItem?.status === "running") interruptForge(baseUrl).catch(() => {});
+        delete runReleaseRefs.current[id];
+        if (runItem?.status === "running") interruptForgeOnce(id, runItem?.baseUrl || baseUrl);
         setRuns((prev) => prev.filter((run) => run.id !== id));
-    }, [baseUrl, runs]);
+    }, [baseUrl, interruptForgeOnce, runs]);
 
+    const retryingPlaceIdsRef = useRef(new Set());
     const retryPlace = useCallback(async (id) => {
+        if (retryingPlaceIdsRef.current.has(id)) return;
         const runItem = runs.find((run) => run.id === id);
-        if (!runItem?.placeSavedFileNames || !runItem.placeToken) return;
+        if (!runItem || runItem.status === "running" || runItem.placeStatus !== "pending" || !runItem?.placeSavedFileNames || !runItem.placeToken) return;
+        retryingPlaceIdsRef.current.add(id);
         try {
             pushStatus("正在重试贴回图片...", 3000);
             await enqueueAutoPlace(runItem.placeSavedFileNames, runItem.placeGroupName || "Forge UI 生成", runItem.placeBounds, runItem.placeToken, runItem.placeDocId, { group: runItem.placeGroupEnabled !== false });
@@ -1352,6 +1550,8 @@ export function ForgeShell({
         } catch (error) {
             updateRun(id, { placeError: error?.reason || error?.message || String(error) });
             pushStatus(`贴回失败：${error?.reason || error?.message || error}`, 5000);
+        } finally {
+            retryingPlaceIdsRef.current.delete(id);
         }
     }, [enqueueAutoPlace, pushStatus, runs, updateRun]);
 
@@ -1374,21 +1574,34 @@ export function ForgeShell({
         else retryPlace(runId);
     }, [onRetrySharedPlace, retryPlace, taskRunsForQueue]);
 
+    const truncateQueueRun = useCallback((platformOrRunId, maybeRunId) => {
+        const runId = maybeRunId ?? platformOrRunId;
+        const platform = maybeRunId ? platformOrRunId : (taskRunsForQueue.find((run) => run.id === runId)?.platform || "forge");
+        onTruncateSharedRun?.(platform, runId);
+    }, [onTruncateSharedRun, taskRunsForQueue]);
+
     const state = { baseUrl, connected, connecting, connectError, message, selectedPresetId, selectedPresetName, presetOptions, presetSaveOpen, presetSaveName, presetSaving, params, models, samplers, schedulers, loras, controlNetModules, controlNetModels, pendingUpload, capturing, runs, queueRuns: taskRunsForQueue, submitting };
-    const actions = { setBaseUrl, connect, selectPreset, getPresetName, canDeletePreset, deletePreset, openPresetSaveDialog, closePresetSaveDialog, setPresetSaveName, commitPresetSave, setParam, addLora, addControlNet, appendPrompt, translatePrompt, refreshLoras: refreshLorasAction, refreshUserPresets, openUserPresetFolder, captureImage, clearImage, run, dismissQueueRun, retryQueuePlace };
+    const actions = { setBaseUrl, connect, selectPreset, getPresetName, canDeletePreset, deletePreset, openPresetSaveDialog, closePresetSaveDialog, setPresetSaveName, commitPresetSave, setParam, addLora, addControlNet, appendPrompt, translatePrompt, refreshLoras: refreshLorasAction, refreshUserPresets, openUserPresetFolder, captureImage, clearImage, run, dismissQueueRun, retryQueuePlace, truncateQueueRun };
     const isHome = currentPage === "home";
 
     return (
         <>
             {squareSelectionWarningDialog}
+            <ForgePresetSaveDialog state={state} actions={actions} />
             <ForgeTopBar isSettingsOpen={!isHome} onToggleView={() => setCurrentPage((p) => p === "home" ? "settings" : "home")} onRefresh={refreshForgeTopBar} />
             <div style={{ flex: 1, minHeight: 0, overflow: "visible", display: isHome ? "flex" : "none", flexDirection: "column", background: "transparent" }}>
                 <ForgeHome state={state} actions={actions} />
             </div>
             <div style={{ flex: 1, minHeight: 0, overflow: "visible", display: isHome ? "none" : "block", background: "transparent" }}>
                 <div className="forge-settings-wrap">
-                    <ForgePresetManagerCard state={state} actions={actions} />
-                    <ComfySettings props={sharedSettings} workbenchId={RESULT_WORKBENCH_FORGE} productLabel="Forge" />
+                    <ComfySettings
+                        props={sharedSettings}
+                        workbenchId={RESULT_WORKBENCH_FORGE}
+                        productLabel="Forge"
+                        extraTabs={[
+                            { id: "presets", label: "预设管理", icon: <IconSettingPreset />, content: <ForgePresetManagerCard state={state} actions={actions} /> },
+                        ]}
+                    />
                 </div>
             </div>
         </>

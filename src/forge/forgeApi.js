@@ -1,4 +1,4 @@
-import { hostFetch } from "../bridge/hostNetwork.js";
+import { hostFetch, hostFetchCancellable } from "../bridge/hostNetwork.js";
 
 function cleanText(value) {
     return value == null ? "" : String(value).trim();
@@ -175,11 +175,41 @@ export async function fetchForgeControlNetModels(baseUrl) {
 
 export async function runForgeImg2Img(baseUrl, payload, signal) {
     if (signal?.aborted) throw new Error("已取消");
-    return forgeFetchJson(baseUrl, "/sdapi/v1/img2img", {
+    const handle = hostFetchCancellable(forgeUrl(baseUrl, "/sdapi/v1/img2img"), {
         method: "POST",
-        body: payload,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
         timeoutMs: 0,
     });
+    const onAbort = () => {
+        try { handle.cancel?.(); } catch (_) {}
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+        if (signal.aborted) {
+            onAbort();
+            throw new Error("已取消");
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+        const response = await handle.promise;
+        if (signal?.aborted) throw new Error("已取消");
+        if (!response?.ok) {
+            const detail = parseJsonBody(response, null);
+            const error = new Error(buildForgeError(response, detail));
+            error.status = response?.status || 0;
+            error.detail = detail;
+            throw error;
+        }
+        return parseJsonBody(response, {});
+    } catch (error) {
+        if (signal?.aborted || String(error?.message || "") === "已取消") throw new Error("已取消");
+        throw error;
+    } finally {
+        if (signal && typeof signal.removeEventListener === "function") {
+            signal.removeEventListener("abort", onAbort);
+        }
+    }
 }
 
 export async function getForgeProgress(baseUrl) {

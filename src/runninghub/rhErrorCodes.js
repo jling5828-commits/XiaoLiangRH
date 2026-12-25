@@ -3,7 +3,7 @@ const CODE_MESSAGES = new Map([
     [380, "工作流不存在：请确认工作流 ID 是否正确"],
     [412, "API 路径异常：请检查接口地址是否正确"],
     [415, "独占 API 资源不足：请等待 30-120 秒后再试"],
-    [416, "账户余额不足：请充值后重试"],
+    [416, "账户积分/余额不足：请充值后重试"],
     [421, "共享 API 并发已满：请排队、降低并发或联系扩容"],
     [423, "未找到任务：任务 ID 可能错误或已被清理"],
     [433, "工作流校验失败：请检查节点参数、字段名和连接关系"],
@@ -21,8 +21,9 @@ const CODE_MESSAGES = new Map([
     [809, "文件过大：请压缩或降低上传尺寸"],
     [810, "工作流未保存或未运行：请在平台保存并手动运行一次"],
     [811, "企业 API Key 无效：请检查密钥或企业权限"],
-    [812, "企业账户余额不足：请充值或更换 Key"],
+    [812, "企业账户积分/余额不足：请充值或更换 Key"],
     [813, "任务已排队：平台已受理，无需重复提交"],
+    [821, "付费积分余额不足：消费级 API 仅支持使用付费积分，免费积分不可用于 API 调用"],
     [901, "WebApp 不存在：请检查应用 ID"],
     [1000, "未知错误：请重试或联系支持"],
     [1001, "请求链接无效：请检查调用链接"],
@@ -50,8 +51,9 @@ const MESSAGE_RULES = [
     [/Network request failed|Failed to fetch|Load failed|HTTP 0|RH_NETWORK_FAILED|TypeError:\s*fetch/i, "RunningHub 网络请求失败：请检查网络/VPN/代理/防火墙或稍后重试"],
     [/RH_REQUEST_TIMEOUT/i, "RunningHub 请求超时：请检查网络/VPN/代理/防火墙后重试"],
     [/暂无权限调用该内容|无权限调用该内容|无权调用|联系发布者开通|no permission|permission denied|unauthori[sz]ed|forbidden/i, "当前 API Key 无权调用该 AI 应用：请联系发布者开通，或更换已授权的应用/Key"],
-    [/TASK_CREATE_FAILED_BY_NOT_ENOUGH_POWER_VALUE/i, "RH币/算力不足：平台拒绝创建任务；若当前是企业共享 Key，请核对 Key 权限和该应用是否绑定企业扣费"],
-    [/TASK_CREATE_FAILED_BY_NOT_ENOUGH_WALLET/i, "账户余额不足：请充值后重试"],
+    [/TASK_CREATE_FAILED_BY_NOT_ENOUGH_POWER_VALUE/i, "RH币/积分或算力不足：平台拒绝创建任务；若当前是企业共享 Key，请核对 Key 权限和该应用是否绑定企业扣费"],
+    [/TASK_CREATE_FAILED_BY_NOT_ENOUGH_WALLET/i, "账户积分/余额不足：请充值后重试"],
+    [/付费积分余额不足/i, "付费积分余额不足：消费级 API 仅支持使用付费积分，免费积分不可用于 API 调用"],
     [/TASK_INSTANCE_MAXED/i, "独占 API 资源不足：请等待 30-120 秒后再试"],
     [/TASK_QUEUE_MAXED/i, "共享 API 并发已满：请排队、降低并发或联系扩容"],
     [/PARAMS_INVALID|Invalid parameters/i, "参数错误：必填参数缺失或类型不符，请核对应用参数"],
@@ -72,7 +74,7 @@ const MESSAGE_RULES = [
     [/APIKEY_FILE_SIZE_EXCEEDED|File size limit exceeded/i, "文件过大：请压缩或降低上传尺寸"],
     [/WORKFLOW_NOT_SAVED_OR_NOT_RUNNING/i, "工作流未保存或未运行：请在平台保存并手动运行一次"],
     [/CORPAPIKEY_INVALID/i, "企业 API Key 无效：请检查密钥或企业权限"],
-    [/CORPAPIKEY_INSUFFICIENT_FUNDS/i, "企业账户余额不足：请充值或更换 Key"],
+    [/CORPAPIKEY_INSUFFICIENT_FUNDS/i, "企业账户积分/余额不足：请充值或更换 Key"],
     [/APIKEY_TASK_IS_QUEUED/i, "任务已排队：平台已受理，无需重复提交"],
     [/WEBAPP_NOT_EXISTS/i, "WebApp 不存在：请检查应用 ID"],
     [/Access Denied: Standard Model API/i, "访问被拒绝：标准模型 API 需要企业级共享 Key"],
@@ -86,7 +88,7 @@ const MESSAGE_RULES = [
 const HTTP_MESSAGES = new Map([
     [400, "请求参数错误：请核对应用参数"],
     [401, "API Key 无效或鉴权失败：请检查 Key 并确认已开通权限"],
-    [403, "API Key 无权限：请确认 Key 是否绑定当前应用或余额是否充足"],
+    [403, "API Key 无权限：请确认 Key 是否绑定当前应用或积分/余额是否充足"],
     [404, "接口地址不存在：请检查 URL 是否正确"],
     [408, "请求超时：请稍后重试"],
     [413, "上传文件过大：请降低尺寸或压缩后重试"],
@@ -125,9 +127,11 @@ function safeJson(value) {
     }
 }
 
+const GENERIC_HTTP_TEXT = /^(?:HTTP\s+\d{3}(?:\s+[A-Za-z][A-Za-z\s-]*)?|Bad Request|Unauthorized|Forbidden|Not Found|Request Timeout|Payload Too Large|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|请求失败)$/i;
+
 export function isRhPermissionError(opts = {}) {
     const status = toFiniteNumber(opts.status);
-    const code = toFiniteNumber(opts.code);
+    const code = toFiniteNumber(opts.code) ?? toFiniteNumber(opts.errorCode);
     if (status === 401 || status === 403 || code === 802 || code === 811 || code === 1014) return true;
     const value = [
         opts.message,
@@ -140,13 +144,15 @@ export function isRhPermissionError(opts = {}) {
 }
 
 export function formatRhError(opts = {}) {
-    const code = toFiniteNumber(opts.code);
+    const code = toFiniteNumber(opts.code) ?? toFiniteNumber(opts.errorCode);
     if (code != null && CODE_MESSAGES.has(code)) return CODE_MESSAGES.get(code);
 
     const platformText = text(opts.message) || text(opts.errorMessage) || text(opts.errorCode);
     if (/^RunningHub\s+.*(?:网络请求失败|请求超时)：/.test(platformText)) return platformText;
     const ruleMessage = messageFromRules(platformText) || messageFromRules(opts.errorCode);
     if (ruleMessage) return ruleMessage;
+
+    if (platformText && !GENERIC_HTTP_TEXT.test(platformText)) return platformText;
 
     const status = toFiniteNumber(opts.status);
     if (status != null && HTTP_MESSAGES.has(status)) return HTTP_MESSAGES.get(status);

@@ -1,3 +1,5 @@
+const { restoreWorkflowFieldValue } = require("./rhWorkflowInputs.js");
+
 const FIELD_ALIASES = {
     nodeId: ["nodeId", "node_id", "nodeid", "NodeId", "NODE_ID"],
     nodeName: ["nodeName", "node_name", "nodename", "NodeName", "NODE_NAME"],
@@ -247,17 +249,68 @@ function pickObjectText(record, keys) {
     return "";
 }
 
-function pushUniqueOption(out, seen, entry) {
+const EXPLICIT_OPTION_ARRAY_KEYS = [
+    "options",
+    "enums",
+    "values",
+    "items",
+    "list",
+    "selectOptions",
+    "optionList",
+    "fieldOptions",
+    "candidate",
+    "candidates",
+    "enum",
+    "choices",
+    "enumValues",
+];
+
+function hasStructuredListOptions(value, depth = 0) {
+    if (depth > 4 || value == null) return false;
+    const raw = unwrapJsonText(value);
+    if (Array.isArray(raw)) {
+        return raw.length > 0 && parseRhListOptions(raw).length > 0;
+    }
+    if (isPlainRecord(raw)) {
+        for (const key of EXPLICIT_OPTION_ARRAY_KEYS) {
+            if (raw[key] != null && raw[key] !== "" && hasStructuredListOptions(raw[key], depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function structuredOptionSourceFromRecord(record) {
+    if (!isPlainRecord(record)) return undefined;
+    for (const key of OPTION_SOURCES) {
+        const value = record[key];
+        if (value !== undefined && value !== null && value !== "" && hasStructuredListOptions(value)) {
+            return value;
+        }
+    }
+    for (const groupKey of ["config", "extra", "schema"]) {
+        const nested = unwrapJsonText(record[groupKey]);
+        if (!isPlainRecord(nested)) continue;
+        const found = structuredOptionSourceFromRecord(nested);
+        if (found !== undefined) return found;
+    }
+    return undefined;
+}
+
+function pushUniqueOption(out, seen, entry, explicit = false) {
     const index = trimString(entry?.index);
     const name = trimString(entry?.name || index);
     if (!index && !name) return;
     const stableIndex = index || name;
     const marker = stableIndex.toLowerCase();
-    if (!marker || seen.has(marker) || OPTION_NOISE_WORDS.has(marker)) return;
+    if (!marker || seen.has(marker)) return;
+    if (!explicit && OPTION_NOISE_WORDS.has(marker)) return;
     seen.add(marker);
     const next = { index: stableIndex, name: name || stableIndex };
     const desc = trimString(entry?.description);
     if (desc && desc !== next.name) next.description = desc;
+    if (explicit) next._explicit = true;
     out.push(next);
 }
 
@@ -286,11 +339,16 @@ function objectMapLooksLikeOptions(record) {
     return keys.some((key) => !ROW_SCHEMA_WORDS.has(key.toLowerCase()) && !OPTION_META_WORDS.has(key.toLowerCase()));
 }
 
-function parseOptionsCore(value, depth, out, seen) {
+function parseOptionsCore(value, depth, out, seen, fromArray = false) {
     if (depth > 8 || value == null) return;
     const raw = unwrapOptionTuple(unwrapJsonText(value));
 
     if (typeof raw === "string") {
+        if (fromArray) {
+            const text = trimString(raw);
+            if (text) pushUniqueOption(out, seen, { index: text, name: text }, true);
+            return;
+        }
         const split = raw.includes("|") || raw.includes(",") || raw.includes("\n") ? raw.split(/[|,\r\n]+/) : [];
         if (split.length > 1) {
             split.map(trimString).filter(Boolean).forEach((text) => pushUniqueOption(out, seen, { index: text, name: text }));
@@ -300,22 +358,22 @@ function parseOptionsCore(value, depth, out, seen) {
 
     if (["number", "boolean"].includes(typeof raw)) {
         const text = String(raw);
-        pushUniqueOption(out, seen, { index: text, name: text });
+        pushUniqueOption(out, seen, { index: text, name: text }, fromArray);
         return;
     }
 
     if (Array.isArray(raw)) {
         for (const item of raw) {
             if (Array.isArray(item) && !primitiveOptionArray(item)) {
-                parseOptionsCore(item, depth + 1, out, seen);
+                parseOptionsCore(item, depth + 1, out, seen, true);
                 continue;
             }
             if (Array.isArray(item)) {
-                item.forEach((part) => parseOptionsCore(part, depth + 1, out, seen));
+                item.forEach((part) => parseOptionsCore(part, depth + 1, out, seen, true));
                 continue;
             }
             const entry = mapEntryToOption(item);
-            if (entry) pushUniqueOption(out, seen, entry);
+            if (entry) pushUniqueOption(out, seen, entry, true);
         }
         return;
     }
@@ -324,12 +382,12 @@ function parseOptionsCore(value, depth, out, seen) {
 
     for (const key of OPTION_SOURCES) {
         if (raw[key] !== undefined && raw[key] !== null && raw[key] !== "") {
-            parseOptionsCore(raw[key], depth + 1, out, seen);
+            parseOptionsCore(raw[key], depth + 1, out, seen, false);
         }
     }
 
     const direct = mapEntryToOption(raw);
-    if (direct) pushUniqueOption(out, seen, direct);
+    if (direct) pushUniqueOption(out, seen, direct, fromArray);
 
     if (objectMapLooksLikeOptions(raw)) {
         for (const key of Object.keys(raw)) {
@@ -356,8 +414,10 @@ function sanitizeOptions(options) {
         const name = trimString(item?.name || index);
         const marker = index.toLowerCase();
         if (!index || seen.has(marker)) continue;
-        if (OPTION_META_WORDS.has(marker) || OPTION_NOISE_WORDS.has(marker)) continue;
-        if (/^(?:fast)?index$/i.test(index)) continue;
+        if (!item?._explicit) {
+            if (OPTION_META_WORDS.has(marker) || OPTION_NOISE_WORDS.has(marker)) continue;
+            if (/^(?:fast)?index$/i.test(index)) continue;
+        }
         seen.add(marker);
         const next = { index, name: name || index };
         const description = trimString(item?.description);
@@ -465,7 +525,9 @@ function mergeNumericFieldData(record, fieldData) {
     const decodedFieldData = unwrapJsonText(fieldData);
     if (isPlainRecord(decodedFieldData)) copyNumericLimits(limits, decodedFieldData);
     copyNumericLimits(limits, record);
-    if (Object.keys(limits).length === 0) return fieldData;
+    if (Object.keys(limits).length === 0) {
+        return isPlainRecord(decodedFieldData) ? decodedFieldData : fieldData;
+    }
     if (isPlainRecord(decodedFieldData)) return { ...decodedFieldData, ...limits };
     return { ...limits };
 }
@@ -494,8 +556,8 @@ export function normalizeRhInputRow(raw) {
     let fieldData = inferFieldData(raw, fieldType);
 
     if (fieldType === "STRING") {
-        const optionCandidate = optionSourceFromRecord(raw);
-        if (parseRhListOptions(optionCandidate).length > 0) {
+        const optionCandidate = structuredOptionSourceFromRecord(raw);
+        if (optionCandidate !== undefined) {
             fieldType = "LIST";
             fieldData = optionCandidate;
         }
@@ -507,12 +569,16 @@ export function normalizeRhInputRow(raw) {
         fieldData = mergeNumericFieldData(raw, fieldData);
     }
 
+    const rawFieldValueKind = trimString(raw.fieldValueKind).toLowerCase();
+    const fieldValueKind = ["number", "boolean", "json"].includes(rawFieldValueKind) ? rawFieldValueKind : "";
+
     return {
         nodeId,
         fieldName,
         fieldType,
         fieldValue: trimString(firstPresent(raw, FIELD_ALIASES.fieldValue)),
         fieldData,
+        ...(fieldValueKind ? { fieldValueKind } : {}),
         nodeName: firstText(raw, FIELD_ALIASES.nodeName),
         description: firstText(raw, FIELD_ALIASES.description),
     };
@@ -602,12 +668,15 @@ export function buildRhRunPayload(rows, fieldValues, pendingUploads) {
         }
 
         const value = clampNumericValueForRow(row, textValueForRow(row, fieldValues || {}));
+        const fieldValueKind = trimString(row.fieldValueKind).toLowerCase();
         const entry = {
             nodeId: row.nodeId,
             fieldName: row.fieldName,
-            fieldValue: String(value ?? ""),
+            fieldValue: fieldValueKind
+                ? restoreWorkflowFieldValue(fieldValueKind, value)
+                : String(value ?? ""),
         };
-        if (fieldType === "LIST" && row.fieldData !== undefined) {
+        if (fieldType === "LIST" && !fieldValueKind && row.fieldData !== undefined) {
             entry.fieldData = typeof row.fieldData === "string" ? row.fieldData : JSON.stringify(row.fieldData);
         }
         nodeInfoList.push(entry);
@@ -654,13 +723,6 @@ export function validateRhImageUploadPayloadReady(rows, pendingUploads) {
     return { ok: true };
 }
 
-function uploadSourceMarker(upload) {
-    const session = trimString(upload?.uploadSessionId);
-    if (session) return `session:${session}`;
-    const base64 = trimString(upload?.fileBase64);
-    return base64 ? `base64:${base64.length}:${base64.slice(0, 32)}` : "";
-}
-
 export function validateRhImageSlotUploadMappings(rows, uploads) {
     const imageKeys = [];
     const imageKeySet = new Set();
@@ -677,7 +739,8 @@ export function validateRhImageSlotUploadMappings(rows, uploads) {
     if (!Array.isArray(uploads) || uploads.length === 0) return { ok: false, message: "图1缺少上传项" };
 
     const seenTargets = new Set();
-    const seenSources = new Set();
+    const sessionIds = new Set();
+    const imageData = new Set();
     for (const upload of uploads) {
         if (!upload) continue;
         const target = rhInputRowKey(upload.nodeId, upload.fieldName);
@@ -685,7 +748,10 @@ export function validateRhImageSlotUploadMappings(rows, uploads) {
         if (seenTargets.has(target)) return { ok: false, message: `图像槽位重复映射：${target}` };
         seenTargets.add(target);
 
-        const source = uploadSourceMarker(upload);
+        // Equal dimensions and encoded lengths often give distinct PNGs identical headers.
+        const session = trimString(upload.uploadSessionId);
+        const seenSources = session ? sessionIds : imageData;
+        const source = session || trimString(upload.fileBase64);
         if (!source) return { ok: false, message: `图像槽位缺少上传数据：${target}` };
         if (seenSources.has(source)) return { ok: false, message: `检测到同一图像被复用到多个槽位：${target}` };
         seenSources.add(source);

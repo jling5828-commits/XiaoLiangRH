@@ -14,6 +14,7 @@ const SUBMIT_BODY_ERROR_PHRASES = Object.freeze([
 ]);
 const ACCOUNT_MONEY_KEYS = Object.freeze(["remainMoney", "balance", "money"]);
 const ACCOUNT_COIN_KEYS = Object.freeze(["remainCoins", "rhCoins", "coins"]);
+const ACCOUNT_POINT_KEYS = Object.freeze(["remainPoint", "remainPoints", "points", "point", "credits"]);
 
 function record(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
@@ -50,9 +51,10 @@ function submitErrorLooksLikeBodyShape(message) {
     return SUBMIT_BODY_ERROR_PHRASES.some((phrase) => lower.includes(phrase));
 }
 
-function statusError(status, statusText = "") {
+function statusError(status, statusText = "", rawBody = "") {
     const error = new Error(`HTTP ${status} ${statusText}`.trim());
     error.status = status;
+    if (rawBody) error.rawBody = String(rawBody).slice(0, 500);
     return error;
 }
 
@@ -148,7 +150,8 @@ export async function rhSubmitAiAppRun(baseUrl, apiKey, payload, opts = {}) {
         const response = await rhPostJsonResult(endpoint, candidate.body, apiKey, opts);
         lastResponse = response;
 
-        if (response.status === 401 || response.status === 403) throw statusError(response.status, response.statusText || "");
+        if (response.status === 401 || response.status === 403) throw statusError(response.status, response.statusText || "", response.rawText);
+        if (!response.ok && !response.json) throw statusError(response.status, response.statusText || "", response.rawText);
 
         const env = normalizeTaskEnvelope(response.json);
         if (response.ok && env.code === 0 && taskId(envPayload(env)?.taskId)) return submitResult(env, response.json);
@@ -159,6 +162,25 @@ export async function rhSubmitAiAppRun(baseUrl, apiKey, payload, opts = {}) {
     }
 
     return submitResult(submitFailure(lastResponse, notes), lastResponse.json);
+}
+
+export async function rhSubmitWorkflowRun(baseUrl, apiKey, payload, opts = {}) {
+    const workflowId = canonicalWebappId(payload?.workflowId ?? payload?.webappId);
+    if (!workflowId) {
+        const env = { ...normalizeTaskEnvelope(null), code: -1, message: "workflowId 无效", data: null };
+        return submitResult(env, null);
+    }
+
+    const body = {
+        apiKey,
+        workflowId,
+        nodeInfoList: Array.isArray(payload?.nodeInfoList) ? payload.nodeInfoList : [],
+        ...submitExtraFields(payload),
+    };
+    const response = await rhPostJsonResult(rhJoinUrl(baseUrl, RH_PATH.WORKFLOW_RUN), body, apiKey, opts);
+    if (response.status === 401 || response.status === 403) throw statusError(response.status, response.statusText || "", response.rawText);
+    if (!response.ok && !response.json) throw statusError(response.status, response.statusText || "", response.rawText);
+    return submitResult(normalizeTaskEnvelope(response.json), response.json);
 }
 
 export async function rhCancelTask(baseUrl, apiKey, taskIdValue, opts = {}) {
@@ -178,13 +200,13 @@ export async function rhTestApiKey(baseUrl, apiKey, opts = {}) {
     }
 
     const env = normalizeTaskEnvelope(response.json);
-    if (env.code === 0) return { ok: true, message: "API Key 可用" };
+    if (response.ok && env.code === 0) return { ok: true, message: "API Key 可用" };
 
-    const rawMessage = env.message || responseMessage(response.json) || `HTTP ${response.status}`;
-    const message = formatRhError({ code: env.code, message: rawMessage, status: response.status });
+    const rawMessage = (response.json ? (env.message || responseMessage(response.json)) : "") || `HTTP ${response.status}`;
+    const message = formatRhError({ code: response.json ? env.code : undefined, message: rawMessage, status: response.status });
     const demoAppMissing = /WEBAPP_NOT_EXISTS|webapp.*not.*exist|webapp.*不存在/i.test(String(rawMessage));
     return {
-        ok: response.ok,
+        ok: response.ok && env.code === 0,
         message: demoAppMissing
             ? `${message}（测试使用的应用 ID：${webappId}；如果这是平台演示应用下线，请填写正确的 AI 应用 ID 后重试）`
             : message,
@@ -195,8 +217,12 @@ export async function rhFetchAccountStatus(baseUrl, apiKey, opts = {}) {
     const response = await rhPostJsonResult(rhJoinUrl(baseUrl, RH_PATH.ACCOUNT_STATUS), { apikey: apiKey }, apiKey, opts);
     const env = normalizeTaskEnvelope(response.json);
     if (!response.ok || env.code !== 0) {
-        const error = new Error(formatRhError({ code: env.code, message: env.message || responseMessage(response.json), status: response.status }));
+        const rawMessage = response.json
+            ? (env.message || responseMessage(response.json))
+            : `HTTP ${response.status} ${response.statusText || ""}`.trim();
+        const error = new Error(formatRhError({ code: response.json ? env.code : undefined, message: rawMessage, status: response.status }));
         error.status = response.status;
+        if (response.json && env.code != null) error.code = env.code;
         throw error;
     }
 
@@ -207,6 +233,10 @@ export async function rhFetchAccountStatus(baseUrl, apiKey, opts = {}) {
         raw: response.json,
         remainMoney: firstNonEmpty(account, ACCOUNT_MONEY_KEYS),
         remainCoins: firstNonEmpty(account, ACCOUNT_COIN_KEYS),
+        remainPoint: firstNonEmpty(account, ACCOUNT_POINT_KEYS),
+        currency: text(account.currency),
+        apiType: text(account.apiType),
+        currentTaskCounts: text(account.currentTaskCounts),
     };
 }
 
@@ -221,10 +251,18 @@ export async function rhQueryTaskResultV2(baseUrl, apiKey, taskIdValue, opts = {
     if (!source) return { kind: "invalid", flat: null };
     const data = record(source.data);
     const resultSource = data || source;
+    const status = field(resultSource, "status");
+    if (!status && source.code != null && Number(source.code) !== 0) {
+        const errCode = Number(source.code);
+        const errMsg = text(source.msg || source.message || source.errorMessage) || `错误码 ${errCode}`;
+        const err = new Error(errMsg);
+        err.code = errCode;
+        throw err;
+    }
 
     return {
         kind: "ok",
-        status: field(resultSource, "status"),
+        status,
         errorCode: field(resultSource, "errorCode"),
         errorMessage: field(resultSource, "errorMessage"),
         promptTips: field(resultSource, "promptTips"),

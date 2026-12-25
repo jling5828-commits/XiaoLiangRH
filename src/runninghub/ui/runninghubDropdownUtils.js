@@ -59,13 +59,19 @@ function menuTop(rect, dropup) {
     return dropup ? rect.top - 2 : rect.bottom + 2;
 }
 
-function dropdownStyleFromRect(rect, dropup, maxMenuHeight) {
+function dropdownStyleFromRect(rect, dropup, maxMenuHeight, element = null) {
     const viewport = viewportSize();
     const cap = Math.max(MIN_HEIGHT, Number(maxMenuHeight) > 0 ? Number(maxMenuHeight) : FALLBACK_HEIGHT);
-    const width = menuWidth(rect.width, viewport.width);
+    const panelRect = element?.closest?.(".rh-work, .arch3-workbench, .rh-settings-wrap")?.getBoundingClientRect?.();
+    const shouldExpand = Boolean(element?.closest?.(".arch3-bento-spec, .arch3-bento-grid")) || (rect.width < viewport.width * 0.72 && viewport.width <= 560);
+    const desiredWidth = shouldExpand
+        ? Math.max(rect.width, (panelRect ? panelRect.width - GAP * 2 : viewport.width - GAP * 2))
+        : rect.width;
+    const width = menuWidth(desiredWidth, viewport.width);
+    const desiredLeft = shouldExpand ? (panelRect ? panelRect.left + GAP : GAP) : rect.left;
     return {
         position: "fixed",
-        left: menuLeft(rect.left, width, viewport.width),
+        left: menuLeft(desiredLeft, width, viewport.width),
         top: menuTop(rect, dropup),
         width,
         maxHeight: maxHeightForDirection(rect, dropup, cap, viewport.height),
@@ -86,7 +92,7 @@ export function useDropdownPosition(containerRef, isOpen, isDropup = false, maxM
         const update = () => {
             const element = containerRef?.current;
             if (!element) return;
-            setStyle(dropdownStyleFromRect(element.getBoundingClientRect(), isDropup, maxMenuHeight));
+            setStyle(dropdownStyleFromRect(element.getBoundingClientRect(), isDropup, maxMenuHeight, element));
         };
         const queueUpdate = () => {
             if (raf != null) return;

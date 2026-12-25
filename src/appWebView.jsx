@@ -8,7 +8,6 @@ import { ensureStorageReady } from "./bridge/persistentStorage.js";
 import { RunninghubShell } from "./runninghub/ui/RunninghubShell.jsx";
 import { installRuntimeLogger } from "./utils/runtimeLogger.js";
 import { StatusProvider } from "./utils/StatusContext.jsx";
-import { migrateXlrhStorageKeys } from "./utils/storageKeyCompat.js";
 import { installDropdownFocusEffect } from "./utils/dropdownFocusEffect.js";
 
 const BOOT_ROOT_ID = "root";
@@ -77,6 +76,9 @@ function fallbackHtml({ title, detail, body = "", tone = "error", retry = false 
 function showFallback(target, options) {
     const host = target || document.body;
     if (!host) return;
+    try {
+        ReactDOM.unmountComponentAtNode(host);
+    } catch (_) {}
     host.innerHTML = fallbackHtml(options);
     const retry = options.retry ? host.querySelector(`#${RETRY_BUTTON_ID}`) : null;
     if (retry) retry.onclick = () => window.location.reload();
@@ -106,14 +108,13 @@ function installWindowCrashFallback(resolveRoot) {
 
         const detail = error?.stack || `${message} (${url || ""}:${line || ""}:${column || ""})`;
         console.error(`${PANEL_LOG} 未捕获错误:`, detail);
-        showFallback(resolveRoot() || document.body, { title: FALLBACK_COPY.loadCrash, detail });
+        showFallback(resolveRoot() || document.body, { title: FALLBACK_COPY.loadCrash, detail, retry: true });
         return true;
     };
 
     window.onunhandledrejection = (event) => {
         const detail = describeError(event?.reason, String(event));
         console.error(`${PANEL_LOG} 未处理 Promise:`, detail);
-        showFallback(resolveRoot() || document.body, { title: FALLBACK_COPY.promiseCrash, detail });
     };
 }
 
@@ -157,7 +158,6 @@ function PanelApp() {
 
 async function preparePanelRuntime() {
     await ensureStorageReady();
-    migrateXlrhStorageKeys();
 }
 
 async function startPanel(rootElement) {

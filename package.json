@@ -1,7 +1,7 @@
 {
   "name": "xiaoliang-rh",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.4.8",
   "displayName": "小梁RH",
   "description": "小梁RH Photoshop UXP panel for RunningHub repair, local cache, decoding, and return-image workflows.",
   "author": "小梁",
@@ -51,6 +51,7 @@
     "release": "npm run build:prod && node scripts/release-installer/build-public-release.cjs",
     "release:plain": "npm run build:prod && node scripts/release-installer/build-release.cjs",
     "check:plugin": "node scripts/pluginSelfCheck.cjs",
+    "sync:ps": "node scripts/sync-ps-plugin.cjs",
     "watch": "nodemon -w src -w plugin -w scripts -w webpack.config.js -e js,jsx,json,css,html,cjs,mjs -x npm run build:dev",
     "uxp:load": "cd dist && uxp plugin load",
     "uxp:reload": "cd dist && uxp plugin reload",
@@ -73,9 +74,7 @@
     "react": "^16.8.6",
     "react-dom": "^16.8.6",
     "react-sortable-hoc": "^2.0.0",
-    "socket.io-client": "^4.8.1",
-    "systeminformation": "^5.31.5",
-    "ws": "^8.20.0"
+    "systeminformation": "^5.31.5"
   },
   "devDependencies": {
     "@babel/core": "^7.8.7",
@@ -86,7 +85,6 @@
     "clean-webpack-plugin": "^2.0.2",
     "css-loader": "^6.8.1",
     "file-loader": "^5.1.0",
-    "javascript-obfuscator": "^5.4.3",
     "nodemon": "^2.0.7",
     "patch-package": "^8.0.1",
     "style-loader": "^1.1.3",

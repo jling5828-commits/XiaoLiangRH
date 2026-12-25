@@ -1,12 +1,19 @@
-import React, { useLayoutEffect, useRef } from "react";
+import React from "react";
 import ReactDOM from "react-dom";
 import { entrypoints } from "uxp";
-import { setupBridge, xiaoliangRhPostMainWebviewUploadSessionsInvalidated } from "./bridgeHandlers.js";
+import {
+    setupBridge,
+    xiaoliangRhCleanupPanelBridge,
+    xiaoliangRhPostMainWebviewUploadSessionsInvalidated,
+} from "./bridgeHandlers.js";
 import { requestHwMonitorShutdown } from "./hwMonitorAutostart.js";
 
 const PANEL_ID = "xiaoliangRhPanel";
+const MAIN_WEBVIEW_HOST_ID = "app-webview-host";
 const MAIN_WEBVIEW_ID = "app-webview";
 const MAIN_WEBVIEW_SRC = "plugin:/app.html";
+const WARMUP_WEBVIEW_ID = "xlrh-webview-warmup";
+const WARMUP_WEBVIEW_SRC = "plugin:/webview-warmup.html";
 const INVALIDATE_DELAY_MS = 400;
 const DEFAULT_PANEL_WIDTH = 350;
 const DEFAULT_PANEL_HEIGHT = 400;
@@ -20,6 +27,7 @@ const panelMenuHandlers = {
 
 let panelRoot = null;
 let panelHost = null;
+let warmupWebview = null;
 
 function resolvePanelNode(eventOrNode) {
     if (!eventOrNode) return null;
@@ -74,6 +82,24 @@ function buildMainWebview() {
     return webview;
 }
 
+function mountWebviewWarmup() {
+    if (warmupWebview?.parentNode) return warmupWebview;
+    const host = document.body || document.documentElement;
+    if (!host) return null;
+
+    warmupWebview = document.getElementById(WARMUP_WEBVIEW_ID) || document.createElement("webview");
+    warmupWebview.id = WARMUP_WEBVIEW_ID;
+    warmupWebview.setAttribute("src", WARMUP_WEBVIEW_SRC);
+    warmupWebview.style.cssText = "position:fixed;left:-2px;top:-2px;display:block;width:1px;height:1px;opacity:0;pointer-events:none;border:0;";
+    if (!warmupWebview.parentNode) host.appendChild(warmupWebview);
+    return warmupWebview;
+}
+
+function removeWebviewWarmup() {
+    if (warmupWebview?.parentNode) warmupWebview.parentNode.removeChild(warmupWebview);
+    warmupWebview = null;
+}
+
 function mountMainWebview(hostNode) {
     if (!hostNode) return null;
     let webview = hostNode.querySelector(`#${MAIN_WEBVIEW_ID}`);
@@ -85,23 +111,10 @@ function mountMainWebview(hostNode) {
     return webview;
 }
 
-function useSingleWebviewMount(hostRef) {
-    const webviewRef = useRef(null);
-    useLayoutEffect(() => {
-        if (webviewRef.current) return undefined;
-        webviewRef.current = mountMainWebview(hostRef.current);
-        return () => {
-            webviewRef.current = null;
-        };
-    }, [hostRef]);
-}
-
 function HostWebviewPanel() {
-    const hostRef = useRef(null);
-    useSingleWebviewMount(hostRef);
     return (
         <div
-            ref={hostRef}
+            id={MAIN_WEBVIEW_HOST_ID}
             style={{
                 position: "relative",
                 display: "flex",
@@ -133,6 +146,7 @@ function attachPanel(eventOrNode) {
     if (root.parentNode && root.parentNode !== host) root.parentNode.removeChild(root);
     if (root.parentNode !== host) host.appendChild(root);
     panelHost = host;
+    mountMainWebview(root.querySelector(`#${MAIN_WEBVIEW_HOST_ID}`));
     return root;
 }
 
@@ -142,6 +156,7 @@ function detachPanel() {
 }
 
 function destroyPanel() {
+    xiaoliangRhCleanupPanelBridge();
     if (panelRoot) {
         try {
             ReactDOM.unmountComponentAtNode(panelRoot);
@@ -160,17 +175,19 @@ function notifyUploadSessionsStale(reason) {
 const pluginLifecycle = {
     create() {
         console.log("[XiaoLiangRH Host] plugin created");
+        mountWebviewWarmup();
         notifyUploadSessionsStale("pluginCreate");
     },
     destroy() {
         console.log("[XiaoLiangRH Host] plugin destroyed");
         destroyPanel();
+        removeWebviewWarmup();
         void requestHwMonitorShutdown().catch(() => {});
     },
 };
 
 const mainPanel = {
-    menuItems: [{ id: "reloadPanel", label: "Reload Plugin", enabled: true, checked: false }],
+    menuItems: [{ id: "reloadPanel", label: "重载插件", enabled: true, checked: false }],
     create() {
         return getPanelRoot();
     },
@@ -178,7 +195,7 @@ const mainPanel = {
         return attachPanel(event);
     },
     hide() {
-        detachPanel();
+        // Keep the only WebView mounted so showing the panel does not cold-start Chromium again.
     },
     destroy() {
         destroyPanel();

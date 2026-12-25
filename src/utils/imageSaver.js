@@ -169,33 +169,40 @@ function buildResultManifestEntry(fileName, byteLength, options = {}, extra = {}
     };
 }
 
-async function appendResultManifest(folder, entry) {
-    if (!folder || !entry?.fileName) return;
-    try {
-        let manifest = { v: 1, entries: [] };
+let manifestWriteQueue = Promise.resolve();
+
+function appendResultManifest(folder, entry) {
+    if (!folder || !entry?.fileName) return Promise.resolve();
+    const run = async () => {
         try {
-            const existing = await folder.getEntry(RESULT_MANIFEST_FILE_NAME);
-            if (existing?.isFile) {
-                const text = await existing.read({ format: formats.utf8 });
-                const parsed = JSON.parse(String(text || "{}"));
-                if (parsed && typeof parsed === "object") {
-                    manifest = {
-                        v: Number(parsed.v || 1) || 1,
-                        entries: Array.isArray(parsed.entries) ? parsed.entries : [],
-                    };
+            let manifest = { v: 1, entries: [] };
+            try {
+                const existing = await folder.getEntry(RESULT_MANIFEST_FILE_NAME);
+                if (existing?.isFile) {
+                    const text = await existing.read({ format: formats.utf8 });
+                    const parsed = JSON.parse(String(text || "{}"));
+                    if (parsed && typeof parsed === "object") {
+                        manifest = {
+                            v: Number(parsed.v || 1) || 1,
+                            entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+                        };
+                    }
                 }
+            } catch (_) {
+                /* create below */
             }
-        } catch (_) {
-            /* create below */
+            const entries = manifest.entries.filter((x) => x?.fileName !== entry.fileName);
+            entries.push(entry);
+            manifest.entries = entries.slice(-RESULT_MANIFEST_MAX_ENTRIES);
+            const mf = await folder.createFile(RESULT_MANIFEST_FILE_NAME, { overwrite: true });
+            await mf.write(JSON.stringify(manifest, null, 2), { format: formats.utf8 });
+        } catch (e) {
+            console.warn("[Save] result manifest 写入失败:", e);
         }
-        const entries = manifest.entries.filter((x) => x?.fileName !== entry.fileName);
-        entries.push(entry);
-        manifest.entries = entries.slice(-RESULT_MANIFEST_MAX_ENTRIES);
-        const mf = await folder.createFile(RESULT_MANIFEST_FILE_NAME, { overwrite: true });
-        await mf.write(JSON.stringify(manifest, null, 2), { format: formats.utf8 });
-    } catch (e) {
-        console.warn("[Save] result manifest 写入失败:", e);
-    }
+    };
+    const next = manifestWriteQueue.then(run, run);
+    manifestWriteQueue = next.catch(() => {});
+    return next;
 }
 
 const XIAOLIANG_RESULT_MARK = "小梁RH";
@@ -247,8 +254,8 @@ export async function saveImageWithBounds(folder, imageUrl, index, options = {})
         throw new Error("目标文件夹不存在");
     }
 
-    // 1. WebView 场景优先走宿主直下直存（避免 Base64 桥接开销）
-    if (!imageUrl.startsWith("data:") && isInWebView() && typeof folder?.token === "string") {
+    // 1. WebView 场景优先走宿主直下直存（避免 Base64 桥接开销）；开启小黄鸭解码时也允许 data: URL 走宿主解码
+    if ((!imageUrl.startsWith("data:") || !!duckDecodeEnabled) && isInWebView() && typeof folder?.token === "string") {
         try {
             const hostRes = await downloadAndSaveImageInHost(
                 {
@@ -320,6 +327,7 @@ export async function saveImageWithBounds(folder, imageUrl, index, options = {})
     // 2. 下载图片
     const { buffer, ext } = await loadResultImageBytes(imageUrl);
     const uint8 = new Uint8Array(buffer);
+    if (!uint8.byteLength) throw new Error("下载的图片数据为空");
 
     // 3. 生成文件名（应用名6字_小梁RH_…）
     const ts = new Date().toISOString().replace(/[-:TZ.]/g, "");
@@ -402,6 +410,7 @@ async function fetchImageBytesViaHost(imageUrl, fallbackExt) {
     const reply = await hostFetch(imageUrl, { method: "GET", returnBinary: true });
     if (!reply?.ok) throw new Error(`hostFetch HTTP ${reply?.status || 0}`);
     const bytes = bytesFromBase64(reply.bodyBase64 || "");
+    if (!bytes.byteLength) throw new Error("hostFetch 返回空图片数据");
     return { buffer: bytes.buffer, ext: imageExtFromMimeOrPath(reply.contentType, fallbackExt) };
 }
 
@@ -414,6 +423,10 @@ function requestImageBytesViaXHR(url, timeoutMs = 60000) {
             const status = Number(xhr.status || 0);
             if (status < 200 || status >= 300) {
                 reject(new Error(`XHR HTTP ${status}`));
+                return;
+            }
+            if (!xhr.response || !xhr.response.byteLength) {
+                reject(new Error("XHR 返回空图片数据"));
                 return;
             }
             resolve({ buffer: xhr.response, contentType: xhr.getResponseHeader("content-type") || "" });

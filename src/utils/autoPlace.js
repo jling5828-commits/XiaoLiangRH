@@ -67,6 +67,19 @@ async function placeFilesOneByOne({ docId, folderToken, files, placeOpts }) {
     }
 }
 
+function boundsSignature(bounds) {
+    if (!bounds || typeof bounds !== "object") return "";
+    return [bounds.left, bounds.top, bounds.right, bounds.bottom]
+        .map((value) => (value == null ? "" : String(value)))
+        .join(",");
+}
+
+function hasDistinctFileBounds(files) {
+    if (!Array.isArray(files) || files.length < 2) return false;
+    const first = boundsSignature(files[0]?.bounds);
+    return files.some((item) => boundsSignature(item?.bounds) !== first);
+}
+
 async function placeSingleOrGroup({ docId, folderToken, files, groupName, placeOpts, groupEnabled = true }) {
     if (!files.length) return;
     if (files.length > 1 && groupEnabled === false) {
@@ -77,10 +90,14 @@ async function placeSingleOrGroup({ docId, folderToken, files, groupName, placeO
         if (files.length === 1) {
             await placeCurrentDocumentOne(folderToken, files[0].fileName, files[0].bounds, placeOpts);
         } else {
+            const distinct = hasDistinctFileBounds(files);
+            const groupEntries = distinct
+                ? files.map((item) => ({ fileName: item.fileName, bounds: item.bounds }))
+                : files.map((item) => item.fileName);
             await photoshop.commands.placeFilesIntoNewGroup(
                 folderToken,
-                files.map((item) => item.fileName),
-                files[0]?.bounds,
+                groupEntries,
+                distinct ? null : files[0]?.bounds,
                 groupName,
                 placeOpts
             );

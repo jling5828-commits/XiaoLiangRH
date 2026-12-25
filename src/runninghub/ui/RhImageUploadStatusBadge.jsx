@@ -30,7 +30,7 @@ function remoteReady(value) {
 }
 
 function imageReady(key, pending, imageModes) {
-    if (pending?.base64) return true;
+    if (pending?.base64 || pending?.uploadSessionId) return true;
     const mode = imageModes?.[key] || FALLBACK_IMAGE_MODE;
     return mode !== "file" && Boolean(pending?.previewBase64);
 }
@@ -39,7 +39,7 @@ function rowReady(row, values, pendingUploads, imageModes) {
     const key = keyFor(row);
     const pending = pendingUploads?.[key];
     if (row.fieldType === "IMAGE") return imageReady(key, pending, imageModes);
-    return pending?.base64 ? true : remoteReady(valueFor(row, values));
+    return pending?.base64 || pending?.uploadSessionId ? true : remoteReady(valueFor(row, values));
 }
 
 function labelForCapture(rows, key) {

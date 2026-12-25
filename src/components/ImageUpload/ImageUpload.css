@@ -83,11 +83,11 @@
 
 .xlup-main-preview:hover,
 .xlup-main-preview:focus-within {
-    border-color: rgba(90, 200, 250, 0.68);
-    background-color: rgba(255, 255, 255, 0.035);
+    border-color: rgba(245, 181, 83, 0.56);
+    background-color: rgba(245, 181, 83, 0.04);
     box-shadow:
         inset 0 0 0 1px rgba(255, 255, 255, 0.05),
-        0 0 0 1px rgba(90, 200, 250, 0.1);
+        0 0 0 1px rgba(245, 181, 83, 0.14);
 }
 
 .xlup-main-preview.loading {
@@ -218,6 +218,16 @@
 .xlup-loading-mask.error {
     background: rgba(92, 16, 20, 0.72);
     color: #ffd8dc;
+}
+
+.rh-shell-container.rh-custom-text-color :is(.xlup-main-slot-label, .xlup-capture-clear-btn, .xlup-loading-mask) {
+    color: rgba(255, 255, 255, 0.94) !important;
+    -webkit-text-fill-color: rgba(255, 255, 255, 0.94) !important;
+}
+
+.rh-shell-container.rh-custom-text-color .xlup-loading-mask.error {
+    color: #ffd8dc !important;
+    -webkit-text-fill-color: #ffd8dc !important;
 }
 
 .xlup-disabled-overlay {

@@ -1,5 +1,11 @@
 import { action, imaging, app, core } from "photoshop";
-import { photoshop, isInWebView, xiaoliangRhPickImageFileToUploadSession } from "../../bridge/uxpBridge.js";
+import {
+    photoshop,
+    isInWebView,
+    xiaoliangRhPickImageFileToUploadSession,
+    xiaoliangRhPeekUploadSessionRawBase64,
+    xiaoliangRhReleaseUploadSession,
+} from "../../bridge/uxpBridge.js";
 import { isXiaoLiangRhHostCaptureEnabled } from "../../config/xiaoliangRhHostCapture.js";
 import {
     rgbaToJPEGBuffer,
@@ -252,10 +258,14 @@ export async function applyTaskPlaceContextBeforeCapture(placeContext) {
                     }
                 }
                 if (!found) throw new Error(`文档已关闭或不存在（id=${docId}）`);
-                await action.batchPlay(
+                const selectReply = await action.batchPlay(
                     [{ _obj: "select", null: { _ref: [{ _ref: "document", _id: docId }] } }],
                     { synchronousExecution: true }
                 );
+                const selectErr = Array.isArray(selectReply) && selectReply.some((item) => item && (item._obj === "error" || (typeof item.message === "string" && item.message.trim())));
+                if (selectErr || app.activeDocument?.id !== docId) {
+                    throw new Error(`无法切换到目标文档（id=${docId}）`);
+                }
             }
             if (bounds) await restoreSelection(bounds);
         },
@@ -295,22 +305,46 @@ function disposeImageDataLater(imageData) {
 }
 
 async function pullImageData(imageData) {
-    if (typeof imageData?.getData === "function") return imageData.getData({});
+    if (typeof imageData?.getData === "function") return imageData.getData({ chunky: true });
     if (imageData?.data && imageData.data.length > 0) return imageData.data;
     if (imageData?.buffer) return new Uint8Array(imageData.buffer);
     throw new Error("无法获取像素数据");
 }
 
+const CAPTURE_HOST_IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+
+function sampleMaxU16(readAt, length) {
+    const len = Math.max(0, Number(length) || 0);
+    if (len === 0) return 0;
+    const step = Math.max(1, Math.floor(len / 8192));
+    let max = 0;
+    for (let i = 0; i < len; i += step) max = Math.max(max, readAt(i));
+    if (len > 1) max = Math.max(max, readAt(len - 1));
+    return max;
+}
+
 function samplesToUint8(source, expectedLength) {
     if (source instanceof Uint8Array) {
+        if (source.length === expectedLength) return source;
+        if (source.length === expectedLength * 2) {
+            const view = new DataView(source.buffer, source.byteOffset, source.byteLength);
+            const out = new Uint8Array(expectedLength);
+            const max = sampleMaxU16((i) => view.getUint16(i * 2, CAPTURE_HOST_IS_LITTLE_ENDIAN), expectedLength);
+            const psRange = max === 0 || max <= 32769;
+            for (let i = 0; i < expectedLength; i++) {
+                const sample = view.getUint16(i * 2, CAPTURE_HOST_IS_LITTLE_ENDIAN);
+                out[i] = psRange ? Math.min(255, Math.round((sample * 255) / 32768)) : Math.min(255, (sample + 128) >> 8);
+            }
+            return out;
+        }
         return source.length > expectedLength ? source.subarray(0, expectedLength) : source;
     }
     const out = new Uint8Array(expectedLength);
     if (source instanceof Uint16Array) {
-        let max = 0;
-        for (let i = 0; i < Math.min(source.length, 4096); i++) max = Math.max(max, source[i]);
-        const psRange = max > 0 && max <= 32769;
-        for (let i = 0; i < expectedLength && i < source.length; i++) {
+        const len = Math.min(source.length, expectedLength);
+        const max = sampleMaxU16((i) => source[i], len);
+        const psRange = max === 0 || max <= 32769;
+        for (let i = 0; i < len; i++) {
             out[i] = psRange ? Math.min(255, Math.round((source[i] * 255) / 32768)) : Math.min(255, (source[i] + 128) >> 8);
         }
         return out;
@@ -355,6 +389,7 @@ function convertToRgba(samples, width, height, components) {
 
 async function readMaskImage(doc, layerID, bounds, targetSize) {
     if (layerID == null) return null;
+    let imageData = null;
     try {
         const result = await imaging.getLayerMask({
             documentID: doc.id,
@@ -362,18 +397,20 @@ async function readMaskImage(doc, layerID, bounds, targetSize) {
             sourceBounds: bounds,
             targetSize: targetSize || undefined,
         });
-        const imageData = result?.imageData;
+        imageData = result?.imageData || null;
         if (!imageData) return null;
         const width = imageData.width;
         const height = imageData.height;
         const components = Math.max(1, Number(imageData.components) || 1);
         const raw = await pullImageData(imageData);
-        const samples = samplesToUint8(raw, width * height * components);
-        disposeImageDataLater(imageData);
+        const converted = samplesToUint8(raw, width * height * components);
+        const samples = converted === raw ? new Uint8Array(converted) : converted;
         return { samples, width, height, components };
     } catch (e) {
         console.warn("[XiaoLiangRH] read layer mask failed", e?.message || e);
         return null;
+    } finally {
+        if (imageData) disposeImageDataLater(imageData);
     }
 }
 
@@ -451,8 +488,7 @@ async function readPixelsFromPS(doc, bounds, mode, layerID, sizeRequest, flags =
         targetSize: targetSize || undefined,
         componentSize: 8,
         colorSpace: "RGB",
-        applyAlpha: true,
-        hasAlpha: true,
+        applyAlpha: false,
     };
     if (mode === "layer" && layerID != null) options.layerID = Number(layerID);
     try {
@@ -473,14 +509,21 @@ async function readPixelsFromPS(doc, bounds, mode, layerID, sizeRequest, flags =
 
     const imageData = result?.imageData;
     if (!imageData) throw new Error("无法读取图像像素");
-    const width = imageData.width;
-    const height = imageData.height;
-    const components = Number(imageData.components) || 4;
-    const raw = await pullImageData(imageData);
-    if (!raw || raw.length === 0) throw new Error("像素数据为空");
-    const samples = samplesToUint8(raw, width * height * components);
-    const rgbaData = convertToRgba(samples, width, height, components);
-    disposeImageDataLater(imageData);
+    let width;
+    let height;
+    let rgbaData;
+    try {
+        width = imageData.width;
+        height = imageData.height;
+        const components = Number(imageData.components) || 4;
+        const raw = await pullImageData(imageData);
+        if (!raw || raw.length === 0) throw new Error("像素数据为空");
+        const samples = samplesToUint8(raw, width * height * components);
+        const converted = convertToRgba(samples, width, height, components);
+        rgbaData = converted === samples ? new Uint8Array(converted) : converted;
+    } finally {
+        try { imageData.dispose?.(); } catch (_) {}
+    }
 
     if (mode === "layer" && layerID != null && !flags.skipLayerMaskComposite) {
         const mask = await readMaskImage(doc, layerID, bounds, targetSize);
@@ -629,6 +672,42 @@ export const captureAll = async (mode = "canvas", opts = {}) => {
                 : {}),
             ...(profile ? { captureProfile: profile } : {}),
         });
+        const allowHostSession = opts.__hostUploadSession !== false && isXiaoLiangRhHostCaptureEnabled();
+        const materializeFrozenFromHost = async (previewBase64, hostUpload, profile) => {
+            let rawReply;
+            try {
+                rawReply = await xiaoliangRhPeekUploadSessionRawBase64(hostUpload.uploadSessionId);
+            } finally {
+                await xiaoliangRhReleaseUploadSession(hostUpload.uploadSessionId).catch(() => {});
+            }
+            const rawBase64 = String(rawReply?.rawBase64 || "").trim();
+            if (!rawReply?.ok || !rawBase64) throw new Error(rawReply?.message || "捕获图缓存读取失败，请重试");
+            const mimeType = rawReply?.mimeType || hostUpload.mimeType || "image/png";
+            const uploadBase64 = `data:${mimeType};base64,${rawBase64}`;
+            const binary = atob(rawBase64);
+            const buf = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) buf[i] = binary.charCodeAt(i);
+            return {
+                previewBase64,
+                uploadBase64,
+                uploadBuffer: buf.buffer,
+                uploadWidth: hostUpload.uploadWidth,
+                uploadHeight: hostUpload.uploadHeight,
+                uploadByteLength: hostUpload.uploadByteLength ?? buf.byteLength,
+                docId: hostUpload.docId ?? null,
+                bounds: hostUpload.bounds ?? null,
+                mimeType,
+                uploadFormat: hostUpload.uploadFormat || (String(mimeType).includes("jpeg") ? "jpg" : "png"),
+                ...(hostUpload.maskUploadBase64 != null
+                    ? {
+                          maskUploadBase64: String(hostUpload.maskUploadBase64),
+                          maskMin: Number(hostUpload.maskMin ?? -1),
+                          maskMax: Number(hostUpload.maskMax ?? -1),
+                      }
+                    : {}),
+                ...(profile ? { captureProfile: profile } : {}),
+            };
+        };
         const fullRequest = {
             sizeLimitMode: "longEdge",
             longEdgeMax,
@@ -639,7 +718,7 @@ export const captureAll = async (mode = "canvas", opts = {}) => {
             previewMaxEdge: previewEncodeMax,
             uploadEncodeFormat,
             jpegQuality,
-            __retainUploadSession: Boolean(opts.__retainUploadSession),
+            __retainUploadSession: allowHostSession && Boolean(opts.__retainUploadSession),
         };
         if (hostPreviewFromUpload) {
             const hostUpload = await profiler.measure("host_upload_session", "host upload session", () => photoshop.captureSelection(mode, fullRequest));
@@ -652,7 +731,10 @@ export const captureAll = async (mode = "canvas", opts = {}) => {
                 uploadHeight: hostUpload.uploadHeight,
                 bounds: hostUpload.bounds ?? null,
             });
-            return toHostResult(previewBase64, hostUpload, profiler.result());
+            const prof = profiler.result();
+            return allowHostSession
+                ? toHostResult(previewBase64, hostUpload, prof)
+                : await materializeFrozenFromHost(previewBase64, hostUpload, prof);
         }
 
         const previewRequest = splitMaskMode
@@ -674,7 +756,10 @@ export const captureAll = async (mode = "canvas", opts = {}) => {
 
         const hostUpload = await profiler.measure("host_upload_session", "host upload session", () => photoshop.captureSelection(mode, fullRequest));
         if (!hostUpload?.uploadSessionId) throw new Error("宿主未返回 uploadSessionId");
-        return toHostResult(previewBase64, hostUpload, profiler.result());
+        const prof = profiler.result();
+        return allowHostSession
+            ? toHostResult(previewBase64, hostUpload, prof)
+            : await materializeFrozenFromHost(previewBase64, hostUpload, prof);
     }
 
     const doc = app.activeDocument;
@@ -753,7 +838,9 @@ export const captureAll = async (mode = "canvas", opts = {}) => {
 export const formatErrorMessage = (e) => {
     const msg = e && typeof e === "object" && "message" in e ? String(e.message || "") : String(e || "");
     if (msg.includes("[NO_DOC]")) return "请先打开一个文档";
+    if (msg.includes("[NO_SELECTION]")) return msg.replace("[NO_SELECTION]", "").trim() || "请先用框选工具框选需要处理的图片区域";
     if (msg.includes("[UNSUPPORTED_MODE]")) return msg.replace("[UNSUPPORTED_MODE]", "").trim();
+    if (/蒙版全黑|fully black|upload blocked/i.test(msg)) return msg;
     if (/Code:\s*-1|Photoshop Error/i.test(msg)) {
         return "获取画布失败。请检查文档是否为 RGB/8 位通道，或尝试缩小选区后重试";
     }
@@ -785,20 +872,28 @@ function readPngDimensions(bytes) {
 }
 
 function readJpegDimensions(bytes) {
+    if (!bytes || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
     let i = 2;
-    while (i < bytes.length - 9) {
+    while (i < bytes.length - 1) {
         if (bytes[i] !== 0xff) {
-            i++;
+            i += 1;
             continue;
         }
-        const marker = bytes[i + 1];
-        const length = (bytes[i + 2] << 8) | bytes[i + 3];
-        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8) {
-            const height = (bytes[i + 5] << 8) | bytes[i + 6];
-            const width = (bytes[i + 7] << 8) | bytes[i + 8];
-            return width > 0 && height > 0 ? { width, height } : null;
+        while (i < bytes.length && bytes[i] === 0xff) i += 1;
+        if (i >= bytes.length) break;
+        const marker = bytes[i];
+        i += 1;
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (i + 1 >= bytes.length) break;
+        const length = (bytes[i] << 8) | bytes[i + 1];
+        if (length < 2 || i + length > bytes.length) break;
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc && length >= 7) {
+            const height = (bytes[i + 3] << 8) | bytes[i + 4];
+            const width = (bytes[i + 5] << 8) | bytes[i + 6];
+            if (width > 0 && height > 0) return { width, height };
         }
-        i += Math.max(2, 2 + length);
+        i += length;
     }
     return null;
 }

@@ -48,6 +48,16 @@ function plainObjectCopy(value) {
     return isRecord(value) ? { ...value } : {};
 }
 
+function sanitizePresetFieldValues(value) {
+    if (!isRecord(value)) return {};
+    return Object.fromEntries(
+        Object.entries(value).filter(([, fieldValue]) => {
+            if (typeof fieldValue === "string" && /^data:/i.test(fieldValue.trim())) return false;
+            return true;
+        })
+    );
+}
+
 function validImageModes(value) {
     if (!isRecord(value)) return {};
     return Object.fromEntries(Object.entries(value).filter(([, mode]) => IMAGE_MODES.has(mode)));
@@ -66,7 +76,7 @@ function presetFromPayload(payload = {}) {
         id: presetId(),
         name: presetName(payload.name),
         updatedAt: Date.now(),
-        fieldValues: plainObjectCopy(payload.fieldValues),
+        fieldValues: sanitizePresetFieldValues(payload.fieldValues),
         imageModes: validImageModes(payload.imageModes),
     };
 }
@@ -118,7 +128,7 @@ export function updateRhAppPreset(webappId, presetIdValue, payload = {}) {
         next[index] = {
             ...next[index],
             updatedAt: Date.now(),
-            fieldValues: plainObjectCopy(payload.fieldValues),
+            fieldValues: sanitizePresetFieldValues(payload.fieldValues),
             imageModes: validImageModes(payload.imageModes),
         };
         doc.byWebappId[key] = next;
@@ -127,7 +137,7 @@ export function updateRhAppPreset(webappId, presetIdValue, payload = {}) {
 }
 
 function storedValueAllowed(row) {
-    return row?.fieldType !== "IMAGE";
+    return row?.fieldType !== "IMAGE" && row?.fieldType !== "AUDIO" && row?.fieldType !== "VIDEO";
 }
 
 function copyStoredTextValue(targetValues, rowKey, storedValues) {

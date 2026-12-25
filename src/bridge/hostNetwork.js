@@ -8,6 +8,10 @@ export function hostFetch(...args) {
     return forward("fetchProxy", args);
 }
 
+export function hostFetchCancellable(...args) {
+    return forward("fetchProxyCancellable", args);
+}
+
 export function hostFetchFormData(...args) {
     return forward("fetchProxyFormData", args);
 }

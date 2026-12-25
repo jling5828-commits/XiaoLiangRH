@@ -217,6 +217,7 @@ export async function decodeDuckImageBytes(bytes, mimeType = "image/png") {
     }
 
     let lastError = null;
+    let specificError = null;
     const diagnostics = [];
     for (const k of [2, 6, 8]) {
         try {
@@ -232,6 +233,10 @@ export async function decodeDuckImageBytes(bytes, mimeType = "image/png") {
             };
         } catch (e) {
             lastError = e;
+            const errMsg = e && typeof e === "object" && "message" in e ? String(e.message) : String(e || "");
+            if (!specificError && /password\s*protected/i.test(errMsg)) {
+                specificError = e;
+            }
             diagnostics.push({
                 k,
                 reason: e?.code || e?.message || PAYLOAD_NOT_FOUND,
@@ -240,9 +245,10 @@ export async function decodeDuckImageBytes(bytes, mimeType = "image/png") {
             });
         }
     }
-    const rawMessage = lastError && typeof lastError === "object" && "message" in lastError
-        ? String(lastError.message)
-        : String(lastError || "decode failed");
+    const primaryError = specificError || lastError;
+    const rawMessage = primaryError && typeof primaryError === "object" && "message" in primaryError
+        ? String(primaryError.message)
+        : String(primaryError || "decode failed");
     const cleanError = /invalid array length|payload length invalid|insufficient image data|payload_not_found/i.test(rawMessage)
         ? ""
         : rawMessage;
@@ -257,7 +263,7 @@ export async function decodeDuckImageBytes(bytes, mimeType = "image/png") {
     return {
         ok: false,
         error: cleanError || diagnosticText,
-        reason: PAYLOAD_NOT_FOUND,
+        reason: specificError ? "password_protected" : PAYLOAD_NOT_FOUND,
         width: imageData.width,
         height: imageData.height,
         diagnostics,

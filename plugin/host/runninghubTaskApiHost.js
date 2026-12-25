@@ -54,9 +54,10 @@ function canTryAlternateSubmitBody(message) {
     return PARAMETER_SHAPE_MARKERS.some((marker) => lower.includes(marker));
 }
 
-function makeAuthError(status, statusText = "") {
+function makeStatusError(status, statusText = "", rawBody = "") {
     const error = new Error(`HTTP ${status} ${statusText}`.trim());
     error.status = status;
+    if (rawBody) error.rawBody = String(rawBody).slice(0, 500);
     return error;
 }
 
@@ -139,7 +140,10 @@ export async function rhSubmitAiAppRunHost(baseUrl, apiKey, payload, opts = {}) 
         lastResponse = response;
 
         if (AUTH_REJECT_STATUS.has(response.status)) {
-            throw makeAuthError(response.status, response.statusText || "");
+            throw makeStatusError(response.status, response.statusText || "", response.rawText);
+        }
+        if (!response.ok && !response.json) {
+            throw makeStatusError(response.status, response.statusText || "", response.rawText);
         }
 
         const env = makeEnvelope(response.json);
@@ -154,6 +158,25 @@ export async function rhSubmitAiAppRunHost(baseUrl, apiKey, payload, opts = {}) 
     }
 
     return submitEnvelopeResult(mergedSubmitFailure(lastResponse, notes), lastResponse.json);
+}
+
+export async function rhSubmitWorkflowRunHost(baseUrl, apiKey, payload, opts = {}) {
+    const workflowId = canonicalWebappId(payload?.workflowId ?? payload?.webappId);
+    if (!workflowId) {
+        const env = { ...makeEnvelope(null), code: -1, message: "workflowId 无效", data: null };
+        return submitEnvelopeResult(env, null);
+    }
+
+    const body = {
+        apiKey,
+        workflowId,
+        nodeInfoList: Array.isArray(payload?.nodeInfoList) ? payload.nodeInfoList : [],
+        ...submitExtras(payload),
+    };
+    const response = await rhPostJsonResultHost(rhJoinUrlHost(baseUrl, RH_PATH.WORKFLOW_RUN), body, apiKey, opts);
+    if (AUTH_REJECT_STATUS.has(response.status)) throw makeStatusError(response.status, response.statusText || "", response.rawText);
+    if (!response.ok && !response.json) throw makeStatusError(response.status, response.statusText || "", response.rawText);
+    return submitEnvelopeResult(makeEnvelope(response.json), response.json);
 }
 
 export async function rhCancelTaskHost(baseUrl, apiKey, taskIdValue, opts = {}) {
@@ -172,10 +195,18 @@ export async function rhQueryTaskResultV2Host(baseUrl, apiKey, taskIdValue, opts
     if (!obj) return { kind: "invalid", flat: null };
     const data = plainObject(obj.data);
     const resultObj = data || obj;
+    const status = fieldText(resultObj, "status");
+    if (!status && obj.code != null && Number(obj.code) !== 0) {
+        const errCode = Number(obj.code);
+        const errMsg = tidyText(obj.msg || obj.message || obj.errorMessage) || `错误码 ${errCode}`;
+        const err = new Error(errMsg);
+        err.code = errCode;
+        throw err;
+    }
 
     return {
         kind: "ok",
-        status: fieldText(resultObj, "status"),
+        status,
         errorCode: fieldText(resultObj, "errorCode"),
         errorMessage: fieldText(resultObj, "errorMessage"),
         promptTips: fieldText(resultObj, "promptTips"),

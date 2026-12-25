@@ -92,17 +92,52 @@ export async function rgbaToPreviewPNGBase64(rgbaData, width, height, maxSize = 
 }
 
 export async function scaleDataUrlToMaxSizePNG(dataUrl, maxSize = Infinity) {
-    return dataUrl;
+    if (!dataUrl || typeof dataUrl !== "string") return dataUrl;
+    const maxEdge = Number(maxSize);
+    if (!Number.isFinite(maxEdge) || maxEdge <= 0) return dataUrl;
+    if (typeof Image === "undefined" || typeof document === "undefined") return dataUrl;
+    return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+            try {
+                const w = Number(img.naturalWidth || img.width || 0);
+                const h = Number(img.naturalHeight || img.height || 0);
+                const longEdge = Math.max(w, h);
+                if (!longEdge || longEdge <= maxEdge) {
+                    resolve(dataUrl);
+                    return;
+                }
+                const ratio = maxEdge / longEdge;
+                const targetW = Math.max(1, Math.round(w * ratio));
+                const targetH = Math.max(1, Math.round(h * ratio));
+                const canvas = document.createElement("canvas");
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) {
+                    resolve(dataUrl);
+                    return;
+                }
+                ctx.drawImage(img, 0, 0, targetW, targetH);
+                const isJpeg = /^data:image\/jpe?g/i.test(dataUrl);
+                resolve(isJpeg ? canvas.toDataURL("image/jpeg", 0.92) : canvas.toDataURL("image/png"));
+            } catch (_) {
+                resolve(dataUrl);
+            }
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+    });
 }
 
 export const scaleDataUrlToMaxSize = scaleDataUrlToMaxSizePNG;
 
 export async function compressDataUrlForUpload(dataUrl, maxSize = 2048) {
-    return scaleDataUrlToConfig(dataUrl, maxSize);
+    return scaleDataUrlToMaxSizePNG(dataUrl, maxSize);
 }
 
-export async function scaleDataUrlToConfig(dataUrl) {
-    return dataUrl;
+export async function scaleDataUrlToConfig(dataUrl, maxSize = Infinity) {
+    return scaleDataUrlToMaxSizePNG(dataUrl, maxSize);
 }
 
 function bytesFromDataUrl(dataUrl) {

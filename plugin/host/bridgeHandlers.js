@@ -40,9 +40,17 @@ import {
     serializeXlrhBridgeError,
     createXlrhBridgeReply,
 } from "./xiaoliangRhBridgeEnvelope.js";
+const {
+    SECURE_SETTINGS_BUNDLE_VERSION,
+    SECURE_SETTINGS_STORAGE_KEY,
+    migrateSecureSettings,
+    normalizeSecureSettingsBundle,
+} = require("../../src/bridge/secureSettingsRules.js");
+const { detectPsTileCorruption } = require("../../src/utils/psTileCorruptionCheck.js");
 const storage = require("uxp").storage;
 const fs = storage.localFileSystem;
 const formats = storage.formats;
+const secureStorage = storage.secureStorage;
 const photoshop = require("photoshop");
 const shell = require("uxp").shell;
 const os = require("os");
@@ -58,6 +66,7 @@ try {
 const _notificationSubs = new Map();
 /** RunningHub runAiApp：按 WebView 请求 id 取消 */
 const _rhAiAppAbortByRequestId = new Map();
+const _networkFetchAbortByRequestId = new Map();
 
 function xiaoliangRhNotificationEventList(events) {
     if (!Array.isArray(events)) return [{ event: "set" }];
@@ -65,6 +74,9 @@ function xiaoliangRhNotificationEventList(events) {
 }
 
 function xiaoliangRhAddPsNotificationBridge(events, listenerId, sendToWebview) {
+    if (_notificationSubs.has(listenerId)) {
+        xiaoliangRhRemovePsNotificationBridge(listenerId);
+    }
     const eventArr = xiaoliangRhNotificationEventList(events);
     const listener = (eventName) => sendToWebview({ type: "ps.notification", listenerId, event: eventName });
     const subscription = photoshop.action.addNotificationListener(eventArr, listener);
@@ -87,6 +99,30 @@ function xiaoliangRhRemovePsNotificationBridge(listenerId) {
     _notificationSubs.delete(listenerId);
     return { ok: true };
 }
+
+export function xiaoliangRhCleanupPanelBridge() {
+    const listener = _xiaoliangRhBridgeStoredHandleMessage;
+    const previous = _xiaoliangRhBridgeWebviewListenerTarget;
+    // Invalidate this generation before aborting requests: callbacks may run synchronously.
+    _xiaoliangRhBridgeStoredHandleMessage = null;
+    _xiaoliangRhBridgeWebviewListenerTarget = null;
+    _xiaoliangRhBridgeMainWebviewEl = null;
+    if (listener) {
+        try { window.removeEventListener("message", listener); } catch (_) {}
+        try { previous?.removeEventListener("message", listener); } catch (_) {}
+    }
+    for (const listenerId of [..._notificationSubs.keys()]) {
+        xiaoliangRhRemovePsNotificationBridge(listenerId);
+    }
+    for (const controller of _rhAiAppAbortByRequestId.values()) {
+        try { controller.abort(); } catch (_) {}
+    }
+    _rhAiAppAbortByRequestId.clear();
+    for (const controller of _networkFetchAbortByRequestId.values()) {
+        try { controller.abort(); } catch (_) {}
+    }
+    _networkFetchAbortByRequestId.clear();
+}
 let _upscaleGroupRef = null;
 let _upscaleSourceLayerId = null;
 /** One WebView generation owns one upscale/stamp context. */
@@ -98,7 +134,7 @@ async function xiaoliangRhRunAiAppBridgeJob(payload, requestId, sendToWebview) {
     try {
         return await runAiAppAndWaitInHost(payload && typeof payload === "object" ? payload : {}, requestId, sendToWebview, controller?.signal);
     } finally {
-        _rhAiAppAbortByRequestId.delete(requestId);
+        if (_rhAiAppAbortByRequestId.get(requestId) === controller) _rhAiAppAbortByRequestId.delete(requestId);
     }
 }
 
@@ -108,7 +144,23 @@ function xiaoliangRhCancelAiAppBridgeJob(requestId) {
     return { ok: true };
 }
 
-/** Main app.html WebView; sendToWebview always posts to it to avoid stale setupBridge closures. */
+async function xiaoliangRhRunCancellableFetchBridgeJob(reqUrl, opts, requestId) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (controller) _networkFetchAbortByRequestId.set(requestId, controller);
+    try {
+        return await xiaoliangRhHostFetch(reqUrl, opts, controller?.signal);
+    } finally {
+        if (_networkFetchAbortByRequestId.get(requestId) === controller) _networkFetchAbortByRequestId.delete(requestId);
+    }
+}
+
+function xiaoliangRhCancelFetchBridgeJob(requestId) {
+    const controller = _networkFetchAbortByRequestId.get(requestId);
+    if (controller) controller.abort();
+    return { ok: true };
+}
+
+/** Unsolicited global notifications use the current WebView. RPC replies belong to one generation. */
 let _xiaoliangRhBridgeMainWebviewEl = null;
 let _xiaoliangRhBridgeStoredHandleMessage = null;
 let _xiaoliangRhBridgeWebviewListenerTarget = null;
@@ -138,15 +190,19 @@ function xiaoliangRhBytesToDataUrl(bytes, mimeType) {
 async function xiaoliangRhPreviewBytesViaCanvas(sourceBytes, mimeType, edgeLimit) {
     if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") return null;
     const bitmap = await createImageBitmap(new Blob([sourceBytes], { type: mimeType }));
-    const sourceW = Math.max(1, bitmap.width || 1);
-    const sourceH = Math.max(1, bitmap.height || 1);
-    const ratio = Math.min(1, edgeLimit / Math.max(sourceW, sourceH));
-    const canvas = new OffscreenCanvas(Math.max(1, Math.round(sourceW * ratio)), Math.max(1, Math.round(sourceH * ratio)));
-    const canvas2d = canvas.getContext("2d");
-    if (!canvas2d) throw new Error("preview canvas unavailable");
-    canvas2d.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const blob = await canvas.convertToBlob({ type: "image/png", quality: 0.92 });
-    return new Uint8Array(await blob.arrayBuffer());
+    try {
+        const sourceW = Math.max(1, bitmap.width || 1);
+        const sourceH = Math.max(1, bitmap.height || 1);
+        const ratio = Math.min(1, edgeLimit / Math.max(sourceW, sourceH));
+        const canvas = new OffscreenCanvas(Math.max(1, Math.round(sourceW * ratio)), Math.max(1, Math.round(sourceH * ratio)));
+        const canvas2d = canvas.getContext("2d");
+        if (!canvas2d) throw new Error("preview canvas unavailable");
+        canvas2d.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await canvas.convertToBlob({ type: "image/png", quality: 0.92 });
+        return new Uint8Array(await blob.arrayBuffer());
+    } finally {
+        try { bitmap.close?.(); } catch (_) {}
+    }
 }
 
 async function xiaoliangRhBuildPreviewDataUrlFromBytes(bytes, mimeType = "image/png", maxEdge = 256) {
@@ -201,9 +257,13 @@ function xiaoliangRhRectangleDescriptor(rect) {
 
 async function xiaoliangRhSelectDocumentById(docId) {
     if (!xiaoliangRhDocumentExists(docId)) throw new Error(`Document is closed or missing (id=${docId})`);
-    await photoshop.action.batchPlay([
+    const reply = await photoshop.action.batchPlay([
         { _obj: "select", null: { _ref: [{ _ref: "document", _id: docId }] } },
     ], { synchronousExecution: true });
+    if (xiaoliangRhBatchPlayHasError(reply) || photoshop.app.activeDocument?.id !== docId) {
+        const errMsg = Array.isArray(reply) ? reply.find((item) => item?.message)?.message : "";
+        throw new Error(errMsg || `无法切换到目标文档 (id=${docId})`);
+    }
 }
 
 async function xiaoliangRhRestoreSelectionRect(rect) {
@@ -269,12 +329,27 @@ function xiaoliangRhSelectionBoundsFromRect(rect) {
 }
 
 async function xiaoliangRhReadCanvasBoundsFromPs(batchPlay) {
+    const activeDoc = photoshop.app.activeDocument;
+    if (activeDoc) {
+        const { width, height } = xiaoliangRhDocumentPixelSize(activeDoc);
+        if (width > 0 && height > 0) {
+            return { top: 0, left: 0, bottom: height, right: width, width, height, centerX: width / 2, centerY: height / 2 };
+        }
+    }
     const reply = await batchPlay([
         { _obj: "get", _target: [{ _property: "width" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] },
         { _obj: "get", _target: [{ _property: "height" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] },
+        { _obj: "get", _target: [{ _property: "resolution" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] },
     ], { synchronousExecution: false });
-    const width = Math.max(1, Math.round(xiaoliangRhNumberFromHostValue(reply?.[0]?.width) || 0));
-    const height = Math.max(1, Math.round(xiaoliangRhNumberFromHostValue(reply?.[1]?.height) || 0));
+    const rawW = reply?.[0]?.width;
+    const rawH = reply?.[1]?.height;
+    const resolution = xiaoliangRhNumberFromHostValue(reply?.[2]?.resolution) || 72;
+    const wNum = xiaoliangRhNumberFromHostValue(rawW) || 0;
+    const hNum = xiaoliangRhNumberFromHostValue(rawH) || 0;
+    const wPx = rawW?._unit === "distanceUnit" ? (wNum * resolution) / 72 : wNum;
+    const hPx = rawH?._unit === "distanceUnit" ? (hNum * resolution) / 72 : hNum;
+    const width = Math.max(1, Math.round(wPx));
+    const height = Math.max(1, Math.round(hPx));
     return { top: 0, left: 0, bottom: height, right: width, width, height, centerX: width / 2, centerY: height / 2 };
 }
 
@@ -323,13 +398,20 @@ async function xiaoliangRhResolvePlaceBounds(batchPlay, { savedBounds, preferSav
 async function xiaoliangRhSelectDocumentForPlace(batchPlay, docId) {
     const id = xiaoliangRhNumberFromHostValue(docId);
     if (!Number.isFinite(id)) return;
-    await batchPlay([
+    if (!xiaoliangRhDocumentExists(id)) {
+        throw new Error(`原文档已关闭或不存在 (id=${id})`);
+    }
+    const reply = await batchPlay([
         { _obj: "select", null: { _ref: [{ _ref: "document", _id: id }] } },
     ], { synchronousExecution: true });
+    if (xiaoliangRhBatchPlayHasError(reply) || photoshop.app.activeDocument?.id !== id) {
+        const errMsg = Array.isArray(reply) ? reply.find((item) => item?.message)?.message : "";
+        throw new Error(errMsg || `无法切换到目标文档 (id=${id})`);
+    }
 }
 
 async function xiaoliangRhPlaceSessionToken(batchPlay, fileSessionToken) {
-    await batchPlay([
+    const reply = await batchPlay([
         {
             _obj: "placeEvent",
             null: { _path: fileSessionToken, _kind: "local" },
@@ -337,6 +419,10 @@ async function xiaoliangRhPlaceSessionToken(batchPlay, fileSessionToken) {
             offset: { _obj: "offset", horizontal: { _unit: "pixelsUnit", _value: 0 }, vertical: { _unit: "pixelsUnit", _value: 0 } },
         },
     ], { synchronousExecution: false });
+    if (xiaoliangRhBatchPlayHasError(reply)) {
+        const errMsg = Array.isArray(reply) ? reply.find((item) => item?.message)?.message : "";
+        throw new Error(errMsg || "Image cannot be placed");
+    }
 }
 
 async function xiaoliangRhTokenForNamedFolderEntry(storageFs, folder, fileName, logTag) {
@@ -414,7 +500,13 @@ function xiaoliangRhBuildFitTransform(layerBounds, targetBounds) {
 async function xiaoliangRhFitPlacedLayerIntoBounds(batchPlay, targetBounds, logTag) {
     const layerBounds = await xiaoliangRhReadPlacedLayerBounds(batchPlay, logTag);
     const transform = xiaoliangRhBuildFitTransform(layerBounds, targetBounds);
-    if (transform) await batchPlay([transform], { synchronousExecution: false });
+    if (transform) {
+        const reply = await batchPlay([transform], { synchronousExecution: false });
+        if (xiaoliangRhBatchPlayHasError(reply)) {
+            const errMsg = Array.isArray(reply) ? reply.find((item) => item?.message)?.message : "";
+            throw new Error(errMsg || "缩放置入图层失败");
+        }
+    }
 }
 
 function xiaoliangRhBuildStretchToBoundsTransform(layerBounds, targetBounds) {
@@ -441,7 +533,13 @@ function xiaoliangRhBuildStretchToBoundsTransform(layerBounds, targetBounds) {
 async function xiaoliangRhStretchPlacedLayerToCanvas(batchPlay, canvasBounds, logTag) {
     const layerBounds = await xiaoliangRhReadPlacedLayerBounds(batchPlay, logTag);
     const transform = xiaoliangRhBuildStretchToBoundsTransform(layerBounds, canvasBounds);
-    if (transform) await batchPlay([transform], { synchronousExecution: true });
+    if (transform) {
+        const reply = await batchPlay([transform], { synchronousExecution: true });
+        if (xiaoliangRhBatchPlayHasError(reply)) {
+            const errMsg = Array.isArray(reply) ? reply.find((item) => item?.message)?.message : "";
+            throw new Error(errMsg || "拉伸置入图层失败");
+        }
+    }
 }
 
 async function xiaoliangRhDocumentSnapshotPngBytes(activeDoc) {
@@ -457,7 +555,9 @@ async function xiaoliangRhDocumentSnapshotPngBytes(activeDoc) {
     try {
         if (activeDoc.colorProfileName && activeDoc.colorProfileName !== "sRGB IEC61966-2.1") options.colorProfile = "sRGB IEC61966-2.1";
     } catch (_) {}
-    const imageData = (await photoshop.imaging.getPixels(options)).imageData;
+    const pixResult = await xiaoliangRhGetPixelsWithDepthFallback(photoshop.app, photoshop.imaging, activeDoc, options);
+    const imageData = pixResult?.imageData;
+    if (!imageData) throw new Error("无法获取像素数据");
     try {
         const widthPx = imageData.width;
         const heightPx = imageData.height;
@@ -512,6 +612,7 @@ async function xiaoliangRhPlaceFileTokenIntoPs({ fileSessionToken, docId, savedB
     let maskWarning = null;
     await photoshop.core.executeAsModal(async () => {
         await xiaoliangRhSelectDocumentForPlace(batchPlay, docId);
+        if (!photoshop.app.activeDocument) throw new Error("请先打开 Photoshop 文档");
         const targetBounds = await xiaoliangRhResolvePlaceBounds(batchPlay, { savedBounds, preferSavedBounds, logTag });
         await xiaoliangRhClearSelectionBeforePlace(batchPlay, logTag);
         await xiaoliangRhPlaceSessionToken(batchPlay, fileSessionToken);
@@ -528,19 +629,14 @@ function xiaoliangRhRectForCapture(raw, docW, docH) {
     const right = Math.ceil(xiaoliangRhNumberFromHostValue(raw.right) || 0);
     const bottom = Math.ceil(xiaoliangRhNumberFromHostValue(raw.bottom) || 0);
     if (right <= left || bottom <= top) return null;
-    return {
-        left: Math.max(0, Math.min(left, docW - 1)),
-        top: Math.max(0, Math.min(top, docH - 1)),
-        right: Math.max(left + 1, Math.min(right, docW)),
-        bottom: Math.max(top + 1, Math.min(bottom, docH)),
-    };
+    return xiaoliangRhClampRectToDocument({ left, top, right, bottom }, docW, docH);
 }
 
 async function xiaoliangRhReadActiveLayerCaptureRect(app, activeLayer, docW, docH) {
     const direct = xiaoliangRhRectForCapture(activeLayer?.bounds, docW, docH);
     if (direct) return direct;
     try {
-        const reply = await app.batchPlay([
+        const reply = await photoshop.action.batchPlay([
             { _obj: "get", _target: [{ _property: "bounds" }, { _ref: "layer", _enum: "ordinal", _value: "targetEnum" }] },
         ], {});
         return xiaoliangRhRectForCapture(reply?.[0]?.bounds || reply?.[0], docW, docH);
@@ -592,10 +688,17 @@ function pickBoundsKeysHost(b) {
     return Object.keys(o).length ? o : null;
 }
 
+function normalizeHostDocId(docId) {
+    if (docId == null || docId === "") return null;
+    const numeric = Number(docId);
+    return Number.isFinite(numeric) ? numeric : null;
+}
+
 function shouldWriteSidecarHost(bounds, docId, resultSidecar) {
     const hasGeom = bounds && typeof bounds === "object" && pickBoundsKeysHost(bounds);
+    const hasDocId = normalizeHostDocId(docId) != null;
     const hasResult = resultSidecar && typeof resultSidecar === "object" && Object.keys(resultSidecar).length > 0;
-    return !!(hasGeom || docId != null || hasResult);
+    return !!(hasGeom || hasDocId || hasResult);
 }
 
 /**
@@ -604,15 +707,18 @@ function shouldWriteSidecarHost(bounds, docId, resultSidecar) {
 async function writeResultBoundsSidecar(folder, fileName, bounds, docId, resultSidecar) {
     if (!shouldWriteSidecarHost(bounds, docId, resultSidecar)) return;
     try {
+        const validDocId = normalizeHostDocId(docId);
+        const rect = bounds != null ? pickBoundsKeysHost(bounds) : null;
         let jsonStr;
-        if (resultSidecar && typeof resultSidecar === "object") {
-            const rect = bounds != null ? pickBoundsKeysHost(bounds) : null;
+        if (resultSidecar && typeof resultSidecar === "object" && Object.keys(resultSidecar).length > 0) {
             const place = { bounds: rect };
-            if (docId != null && typeof docId === "number") place.docId = docId;
+            if (validDocId != null) place.docId = validDocId;
             const obj = { v: RESULT_SIDECAR_V_HOST, place, result: resultSidecar };
             jsonStr = JSON.stringify(obj);
-        } else if (bounds && typeof bounds === "object") {
-            jsonStr = JSON.stringify(docId != null ? { ...bounds, docId } : bounds);
+        } else if (rect) {
+            jsonStr = JSON.stringify(validDocId != null ? { ...bounds, docId: validDocId } : bounds);
+        } else if (validDocId != null) {
+            jsonStr = JSON.stringify({ docId: validDocId });
         } else {
             return;
         }
@@ -663,7 +769,7 @@ async function xiaoliangRhCapturePreviewFromActiveDocument(opts = {}) {
     const mode = opts.mode || "canvas";
     const maxSize = Number(opts.maxSize) > 0 ? Number(opts.maxSize) : 256;
     const captured = await photoshop.core.executeAsModal(
-        () => xiaoliangRhExecutePsCaptureSelectionModalCore(mode, { longEdgeMax: maxSize }),
+        (executionContext) => xiaoliangRhExecutePsCaptureSelectionModalCore(mode, { longEdgeMax: maxSize }, executionContext),
         { commandName: "Preview Capture" }
     );
     const rgbaBytes = xiaoliangRhBytesFromBase64Text(captured?.rgbaBase64);
@@ -714,11 +820,13 @@ function xiaoliangRhResolveCaptureTargetSize(bounds, opts, mode) {
     return targetSize;
 }
 
+const HOST_IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+
 async function xiaoliangRhReadDocumentBitDepth(app, doc) {
     try {
         const direct = Number(doc.bitsPerChannel);
         if (Number.isFinite(direct) && direct > 0) return direct;
-        const reply = await app.batchPlay([
+        const reply = await photoshop.action.batchPlay([
             { _obj: "get", _target: [{ _property: "depth" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] },
         ], {});
         return Number(reply?.[0]?.depth) || 8;
@@ -740,10 +848,22 @@ async function xiaoliangRhGetPixelsWithDepthFallback(app, imaging, doc, options)
 }
 
 async function xiaoliangRhGetImageDataBuffer(imageData) {
-    if (typeof imageData.getData === "function") return imageData.getData({});
+    if (typeof imageData.getData === "function") return imageData.getData({ chunky: true });
     if (imageData.data?.length) return imageData.data;
     if (imageData.buffer) return new Uint8Array(imageData.buffer);
     throw new Error("无法获取像素数据");
+}
+
+function xiaoliangRhSampleMaxU16(readAt, length) {
+    const len = Math.max(0, Number(length) || 0);
+    if (len === 0) return 0;
+    const step = Math.max(1, Math.floor(len / 8192));
+    let sampleMax = 0;
+    for (let index = 0; index < len; index += step) {
+        sampleMax = Math.max(sampleMax, readAt(index));
+    }
+    if (len > 1) sampleMax = Math.max(sampleMax, readAt(len - 1));
+    return sampleMax;
 }
 
 function xiaoliangRhTypedPixelsToByteArray(rawBuffer, expectedLength) {
@@ -751,9 +871,8 @@ function xiaoliangRhTypedPixelsToByteArray(rawBuffer, expectedLength) {
     if (rawBuffer instanceof Uint8Array && rawBuffer.length === expectedLength) return rawBuffer;
     const output = new Uint8Array(expectedLength);
     if (rawBuffer instanceof Uint16Array) {
-        let sampleMax = 0;
-        for (let index = 0; index < Math.min(rawBuffer.length, 5000); index += 1) sampleMax = Math.max(sampleMax, rawBuffer[index]);
-        const divisor = sampleMax > 0 && sampleMax <= 32769 ? 32768 : 65535;
+        const sampleMax = xiaoliangRhSampleMaxU16((i) => rawBuffer[i], Math.min(expectedLength, rawBuffer.length));
+        const divisor = sampleMax === 0 || sampleMax <= 32769 ? 32768 : 65535;
         for (let index = 0; index < expectedLength && index < rawBuffer.length; index += 1) {
             output[index] = Math.min(255, Math.round(rawBuffer[index] * 255 / divisor));
         }
@@ -768,12 +887,11 @@ function xiaoliangRhTypedPixelsToByteArray(rawBuffer, expectedLength) {
     const bytes = rawBuffer instanceof Uint8Array ? rawBuffer : new Uint8Array(rawBuffer);
     if (bytes.length === expectedLength) return bytes;
     if (bytes.length === expectedLength * 2) {
-        const hiFirst = bytes[0] >= bytes[1];
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const sampleMax = xiaoliangRhSampleMaxU16((i) => view.getUint16(i * 2, HOST_IS_LITTLE_ENDIAN), expectedLength);
+        const divisor = sampleMax === 0 || sampleMax <= 32769 ? 32768 : 65535;
         for (let index = 0; index < expectedLength; index += 1) {
-            const offset = index * 2;
-            const hi = bytes[offset + (hiFirst ? 0 : 1)];
-            const lo = bytes[offset + (hiFirst ? 1 : 0)];
-            output[index] = Math.min(255, Math.round(((hi << 8) | lo) * 255 / 32768));
+            output[index] = Math.min(255, Math.round(view.getUint16(index * 2, HOST_IS_LITTLE_ENDIAN) * 255 / divisor));
         }
         return output;
     }
@@ -941,7 +1059,7 @@ function xiaoliangRhClampRectToDocument(rect, docWidth, docHeight) {
 
 async function xiaoliangRhReadActiveSelectionRect(app, doc, { allowDomFallback = true } = {}) {
     try {
-        const selectionInfo = await app.batchPlay([
+        const selectionInfo = await photoshop.action.batchPlay([
             {
                 _obj: "get",
                 _target: [
@@ -1011,30 +1129,33 @@ async function xiaoliangRhResponseBytes(response, { requestId, progressSink } = 
     const declaredTotal = Number(response.headers?.get?.("content-length") || 0) || 0;
     const reader = response.body?.getReader?.();
     if (!reader) {
-        const bytes = new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
+        const bytes = new Uint8Array(await response.arrayBuffer());
         xiaoliangRhEmitDownloadProgress(progressSink, requestId, bytes.length, bytes.length);
         return bytes;
     }
     const chunks = [];
     let loaded = 0;
     let lastProgressAt = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = xiaoliangRhReaderValueToBytes(value);
-        const chunkLength = Number(chunk?.byteLength || chunk?.length || 0);
-        if (chunk && chunkLength > 0) {
-            chunks.push(chunk);
-            loaded += chunkLength;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = xiaoliangRhReaderValueToBytes(value);
+            const chunkLength = Number(chunk?.byteLength || chunk?.length || 0);
+            if (chunk && chunkLength > 0) {
+                chunks.push(chunk);
+                loaded += chunkLength;
+            }
+            const now = Date.now();
+            if (now - lastProgressAt > 120) {
+                xiaoliangRhEmitDownloadProgress(progressSink, requestId, loaded, declaredTotal);
+                lastProgressAt = now;
+            }
         }
-        const now = Date.now();
-        if (now - lastProgressAt > 120) {
-            xiaoliangRhEmitDownloadProgress(progressSink, requestId, loaded, declaredTotal);
-            lastProgressAt = now;
-        }
+    } finally {
+        try { reader.releaseLock?.(); } catch (_) {}
     }
-    const streamed = loaded > 0 ? xiaoliangRhMergeByteChunks(chunks, loaded) : null;
-    const bytes = streamed || new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
+    const bytes = loaded > 0 ? xiaoliangRhMergeByteChunks(chunks, loaded) : new Uint8Array(0);
     xiaoliangRhEmitDownloadProgress(progressSink, requestId, bytes.length, declaredTotal || bytes.length);
     return bytes;
 }
@@ -1048,6 +1169,7 @@ async function xiaoliangRhLoadResultImageBytes(imageUrl, { timeoutMs, requestId,
         const response = await fetch(imageUrl, { method: "GET", signal: controller?.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const bytes = await xiaoliangRhResponseBytes(response, { requestId, progressSink });
+        if (controller?.signal?.aborted) throw new Error("请求超时");
         const contentType = String(response.headers?.get?.("content-type") || "");
         return { bytes, contentType, ext: inferExtFromContentType(contentType, inferExtFromUrl(imageUrl)) };
     } catch (error) {
@@ -1089,7 +1211,10 @@ async function xiaoliangRhOpenShellPath(pathOrUrl) {
 
 async function xiaoliangRhOpenExternalUrl(url) {
     const opener = typeof shell.openExternal === "function" ? shell.openExternal : shell.openPath;
-    await opener.call(shell, url);
+    const openErr = await opener.call(shell, url);
+    if (typeof openErr === "string" && openErr.trim()) {
+        return { ok: false, error: openErr.trim() };
+    }
     return { ok: true };
 }
 
@@ -1108,25 +1233,35 @@ async function xiaoliangRhOpenBundledPluginFile(relativePath) {
         entry = cursor;
     }
     if (!entry?.isFile) throw new Error(`File not found: ${relativePath}`);
-    await shell.openPath(entry.nativePath);
+    const openErr = await shell.openPath(entry.nativePath);
+    if (typeof openErr === "string" && openErr.trim()) {
+        return { ok: false, error: openErr.trim() };
+    }
     return { ok: true };
 }
 
 async function xiaoliangRhDataFolderSettingsFile({ create = false } = {}) {
     const dataFolder = await fs.getDataFolder();
-    return create
-        ? dataFolder.createFile("settings.json", { overwrite: true })
-        : dataFolder.getEntry("settings.json");
+    if (create) return dataFolder.createFile("settings.json", { overwrite: true });
+    try {
+        return await dataFolder.getEntry("settings.json");
+    } catch (error) {
+        // UXP does not consistently expose a not-found code. Confirm absence before
+        // reporting a first launch: a busy or inaccessible file must not become {}.
+        const entries = await dataFolder.getEntries();
+        if (!Array.isArray(entries) || entries.some((item) => String(item?.name || "").toLowerCase() === "settings.json")) {
+            throw error;
+        }
+        return null;
+    }
 }
 
 async function xiaoliangRhReadSettingsTextOrNull() {
-    try {
-        const entry = await xiaoliangRhDataFolderSettingsFile();
-        const text = await entry.read({ format: formats.utf8 });
-        return typeof text === "string" ? text : "";
-    } catch (_) {
-        return null;
-    }
+    const entry = await xiaoliangRhDataFolderSettingsFile();
+    if (entry === null) return null;
+    const text = await entry.read({ format: formats.utf8 });
+    if (typeof text !== "string") throw new Error("settings.json 未返回文本，已停止加载");
+    return text;
 }
 
 async function xiaoliangRhWriteSettingsText(content) {
@@ -1135,41 +1270,133 @@ async function xiaoliangRhWriteSettingsText(content) {
     return { ok: true };
 }
 
-async function xiaoliangRhBackupSettingsIfNonEmpty(dataFolder) {
-    const raw = await xiaoliangRhReadSettingsTextOrNull();
-    if (!raw || !raw.replace(/^\uFEFF/, "").trim()) return false;
-    const backup = await dataFolder.createFile(`settings.corrupt.${Date.now()}.json`, { overwrite: true });
-    await backup.write(raw, { format: formats.utf8 });
-    return true;
+function xiaoliangRhDecodeSecureText(value) {
+    if (typeof value === "string") return value;
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+    if (!bytes.length) return "";
+    if (typeof TextDecoder === "function") return new TextDecoder("utf-8").decode(bytes);
+    let encoded = "";
+    for (const byte of bytes) encoded += `%${byte.toString(16).padStart(2, "0")}`;
+    return decodeURIComponent(encoded);
+}
+
+async function xiaoliangRhReadSecureSettingsBundle() {
+    const value = await secureStorage.getItem(SECURE_SETTINGS_STORAGE_KEY);
+    const text = xiaoliangRhDecodeSecureText(value);
+    if (!text) return normalizeSecureSettingsBundle();
+    let bundle;
+    try { bundle = JSON.parse(text); } catch (_) { throw new Error("安全存储内容无法解析"); }
+    const record = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+    if (!record(bundle) || bundle.version !== SECURE_SETTINGS_BUNDLE_VERSION ||
+        !record(bundle.values) || !record(bundle.thirdProviderKeys)) {
+        throw new Error("安全存储格式不兼容，已阻止覆盖");
+    }
+    return normalizeSecureSettingsBundle(bundle);
+}
+
+async function xiaoliangRhWriteSecureSettingsBundle(bundleInput) {
+    if (!secureStorage || typeof secureStorage.setItem !== "function" || typeof secureStorage.getItem !== "function") {
+        return { ok: false, available: false, error: "UXP 安全存储不可用" };
+    }
+    const bundle = normalizeSecureSettingsBundle(bundleInput);
+    const serialized = JSON.stringify(bundle);
+    await secureStorage.setItem(SECURE_SETTINGS_STORAGE_KEY, serialized);
+    const verified = await xiaoliangRhReadSecureSettingsBundle();
+    if (JSON.stringify(verified) !== serialized) {
+        return { ok: false, available: true, error: "UXP 安全存储校验失败" };
+    }
+    return { ok: true, available: true, bundle };
+}
+
+async function xiaoliangRhMigrateSettingsSecrets() {
+    if (!secureStorage || typeof secureStorage.getItem !== "function") {
+        return { ok: true, available: false };
+    }
+    try {
+        const existingBundle = await xiaoliangRhReadSecureSettingsBundle();
+        const raw = await xiaoliangRhReadSettingsTextOrNull();
+        if (raw === null || !String(raw).replace(/^\uFEFF/, "").trim()) {
+            const stored = await xiaoliangRhWriteSecureSettingsBundle(existingBundle);
+            return stored.ok ? stored : { ok: false, available: false, error: stored.error };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(String(raw).replace(/^\uFEFF/, ""));
+        } catch (_) {
+            return { ok: true, available: true, bundle: existingBundle };
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return { ok: true, available: true, bundle: existingBundle };
+        }
+        const migrated = migrateSecureSettings(parsed, existingBundle);
+        const stored = await xiaoliangRhWriteSecureSettingsBundle(migrated.bundle);
+        if (!stored.ok) return { ok: false, available: false, error: stored.error };
+        const sanitized = JSON.stringify(migrated.settings);
+        if (sanitized !== JSON.stringify(parsed)) await xiaoliangRhWriteSettingsText(sanitized);
+        return { ok: true, available: true, bundle: migrated.bundle };
+    } catch (_) {
+        return { ok: false, available: false, error: "UXP 安全存储迁移失败" };
+    }
 }
 
 async function xiaoliangRhQuarantineSettingsAndReset() {
     try {
         const dataFolder = await fs.getDataFolder();
-        let backupWritten = false;
-        try { backupWritten = await xiaoliangRhBackupSettingsIfNonEmpty(dataFolder); } catch (_) { backupWritten = false; }
+        const raw = await xiaoliangRhReadSettingsTextOrNull();
+        const text = raw?.replace(/^\uFEFF/, "").trim();
+        if (!text) return { ok: false, error: "配置已发生变化，请重新读取" };
+        let parsed;
+        try { parsed = JSON.parse(text); } catch (_) { /* invalid JSON needs a backup */ }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return { ok: false, error: "当前配置有效，已取消重置" };
+        }
+        const backup = await dataFolder.createFile(`settings.corrupt.${Date.now()}.json`, { overwrite: false });
+        await backup.write(raw, { format: formats.utf8 });
+        const saved = await backup.read({ format: formats.utf8 });
+        if (saved !== raw || await xiaoliangRhReadSettingsTextOrNull() !== raw) {
+            return { ok: false, error: "配置备份校验失败或原文件已更改，已阻止重置" };
+        }
         await xiaoliangRhWriteSettingsText("{}");
-        return { ok: true, backupWritten };
+        return { ok: true, backupWritten: true };
     } catch (error) {
         return { ok: false, error: String(error?.message || error) };
     }
 }
 
 function xiaoliangRhBuildFetchTimeout(opts = {}) {
+    if (opts.timeoutMs === 0) return 0;
     const buffer = typeof opts.hostTimeoutBufferMs === "number" ? Math.max(0, opts.hostTimeoutBufferMs) : 60000;
-    return typeof opts.timeoutMs === "number" ? opts.timeoutMs + buffer : 660000;
+    return typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs + buffer : 660000;
 }
 
-function xiaoliangRhFetchController(timeoutMs) {
+function xiaoliangRhFetchController(timeoutMs, parentSignal) {
     if (typeof AbortController === "undefined") return { controller: null, timeoutId: null };
     const controller = new AbortController();
-    return { controller, timeoutId: setTimeout(() => controller.abort(), timeoutMs) };
+    let timedOut = false;
+    const abortFromParent = () => controller.abort();
+    if (parentSignal) {
+        if (parentSignal.aborted) controller.abort();
+        else parentSignal.addEventListener("abort", abortFromParent, { once: true });
+    }
+    const effectiveTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+    return {
+        controller,
+        timeoutId: effectiveTimeout > 0
+            ? setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, effectiveTimeout)
+            : null,
+        timedOut: () => timedOut,
+        dispose: () => parentSignal?.removeEventListener?.("abort", abortFromParent),
+    };
 }
 
 async function xiaoliangRhReadFetchResponse(resp, returnBinary) {
     if (returnBinary) {
-        const bytes = new Uint8Array(await resp.arrayBuffer().catch(() => new ArrayBuffer(0)));
-        const binary = typeof TextDecoder !== "undefined" ? new TextDecoder("latin1").decode(bytes) : _uint8ToBinaryFallback(bytes);
+        const buf = resp.ok ? await resp.arrayBuffer() : await resp.arrayBuffer().catch(() => new ArrayBuffer(0));
+        const bytes = new Uint8Array(buf);
+        const binary = _uint8ToBinaryFallback(bytes);
         return {
             ok: resp.ok,
             status: resp.status,
@@ -1182,21 +1409,25 @@ async function xiaoliangRhReadFetchResponse(resp, returnBinary) {
         ok: resp.ok,
         status: resp.status,
         statusText: resp.statusText || "",
-        body: await resp.text().catch(() => ""),
+        body: resp.ok ? await resp.text() : await resp.text().catch(() => ""),
     };
 }
 
-async function xiaoliangRhHostFetch(reqUrl, opts = {}) {
-    const { controller, timeoutId } = xiaoliangRhFetchController(xiaoliangRhBuildFetchTimeout(opts));
+async function xiaoliangRhHostFetch(reqUrl, opts = {}, parentSignal) {
+    const scope = xiaoliangRhFetchController(xiaoliangRhBuildFetchTimeout(opts), parentSignal);
+    const { controller, timeoutId } = scope;
     try {
         const fetchOpts = { method: opts.method || "GET", headers: opts.headers || {}, body: opts.body };
         if (controller) fetchOpts.signal = controller.signal;
-        return await xiaoliangRhReadFetchResponse(await fetch(reqUrl, fetchOpts), opts.returnBinary === true);
+        const result = await xiaoliangRhReadFetchResponse(await fetch(reqUrl, fetchOpts), opts.returnBinary === true);
+        if (controller?.signal?.aborted) throw new Error(scope.timedOut?.() ? "请求超时" : "已取消");
+        return result;
     } catch (error) {
-        if (error?.name === "AbortError") throw new Error("请求超时");
+        if (error?.name === "AbortError") throw new Error(scope.timedOut?.() ? "请求超时" : "已取消");
         throw error;
     } finally {
         if (timeoutId) clearTimeout(timeoutId);
+        scope.dispose?.();
     }
 }
 
@@ -1229,7 +1460,24 @@ function xiaoliangRhUploadFetchError(error, timeoutMs) {
 
 async function xiaoliangRhParseUploadBinaryResponse(response) {
     const bodyText = await response.text().catch(() => "");
-    if (!response.ok) return { ok: false, status: response.status, message: response.statusText || "" };
+    if (!response.ok) {
+        let parsed = null;
+        try {
+            parsed = bodyText ? JSON.parse(bodyText) : null;
+        } catch (_) {
+            parsed = null;
+        }
+        const parsedMsg = parsed && typeof parsed === "object"
+            ? String(parsed.msg || parsed.message || parsed.errorMessage || "").trim()
+            : "";
+        return {
+            ok: false,
+            status: response.status,
+            ...(parsed && typeof parsed === "object" && parsed.code != null ? { code: parsed.code } : {}),
+            message: parsedMsg || response.statusText || "",
+            ...(bodyText ? { rawBody: bodyText.slice(0, 300) } : {}),
+        };
+    }
     let envelope;
     try {
         envelope = JSON.parse(bodyText || "{}");
@@ -1237,7 +1485,7 @@ async function xiaoliangRhParseUploadBinaryResponse(response) {
         return { ok: false, status: response.status, message: "上传响应不是合法 JSON" };
     }
     const code = Number(envelope?.code ?? envelope?.env?.code ?? 0);
-    const message = String(envelope?.message ?? envelope?.env?.message ?? "");
+    const message = String(envelope?.message ?? envelope?.msg ?? envelope?.env?.message ?? envelope?.env?.msg ?? "");
     const data = envelope?.data && typeof envelope.data === "object" ? envelope.data : {};
     if (code !== 0) return { ok: false, status: response.status, code, message: message || "上传失败" };
     const uploadedName = String(data.fileName || data.file_name || data.path || data.filePath || data.file_path || "").trim();
@@ -1264,7 +1512,11 @@ async function xiaoliangRhPostRunningHubBinaryUpload({ uploadUrl, apiKey, bytes,
             headers: { Authorization: `Bearer ${apiKey}`, "User-Agent": PLUGIN_HTTP_USER_AGENT_RH },
             ...(controller ? { signal: controller.signal } : {}),
         });
-        return xiaoliangRhParseUploadBinaryResponse(response);
+        const parsed = await xiaoliangRhParseUploadBinaryResponse(response);
+        if (controller?.signal?.aborted) {
+            return xiaoliangRhUploadFetchError(Object.assign(new Error("aborted"), { name: "AbortError" }), timeoutMs);
+        }
+        return parsed;
     } catch (error) {
         return xiaoliangRhUploadFetchError(error, timeoutMs);
     } finally {
@@ -1285,25 +1537,52 @@ function xiaoliangRhAppendMultipartBytes(formData, fieldName, bytes, mimeType, f
     formData.append(String(fieldName || "file").trim() || "file", new Blob([bytes], { type }), name);
 }
 
-async function xiaoliangRhPostMultipart(reqUrl, formData, headers) {
+async function xiaoliangRhPostMultipart(reqUrl, formData, headers, timeoutMs) {
+    const parsedTimeout = Number(timeoutMs);
+    const effectiveTimeout = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.max(1000, parsedTimeout) : 0;
+    const scope = effectiveTimeout > 0 ? xiaoliangRhFetchController(effectiveTimeout) : null;
     try {
-        const response = await fetch(reqUrl, { method: "POST", body: formData, headers: xiaoliangRhHeadersForMultipart(headers) });
-        return { ok: response.ok, status: response.status, statusText: response.statusText || "", body: await response.text().catch(() => "") };
+        const fetchOpts = {
+            method: "POST",
+            body: formData,
+            headers: xiaoliangRhHeadersForMultipart(headers),
+            ...(scope?.controller ? { signal: scope.controller.signal } : {}),
+        };
+        const response = await fetch(reqUrl, fetchOpts);
+        const body = await response.text().catch(() => "");
+        if (scope?.controller?.signal?.aborted) {
+            return {
+                ok: false,
+                status: 0,
+                statusText: effectiveTimeout > 0 ? `上传超时（${Math.round(effectiveTimeout / 1000)}秒）` : "已取消",
+                body: "",
+            };
+        }
+        return { ok: response.ok, status: response.status, statusText: response.statusText || "", body };
     } catch (error) {
-        return { ok: false, status: 0, statusText: error?.message || String(error), body: "" };
+        const aborted = error?.name === "AbortError";
+        return {
+            ok: false,
+            status: 0,
+            statusText: aborted && effectiveTimeout > 0 ? `上传超时（${Math.round(effectiveTimeout / 1000)}秒）` : (error?.message || String(error)),
+            body: "",
+        };
+    } finally {
+        if (scope?.timeoutId) clearTimeout(scope.timeoutId);
+        scope?.dispose?.();
     }
 }
 
 async function xiaoliangRhFetchMultipartSingle(args) {
-    const [reqUrl, formFields = {}, fileBase64, fileName = "image.png", mimeType = "image/png", extraHeaders = {}, fileFieldName = "file"] = args;
+    const [reqUrl, formFields = {}, fileBase64, fileName = "image.png", mimeType = "image/png", extraHeaders = {}, fileFieldName = "file", timeoutMs] = args;
     const formData = new FormData();
     xiaoliangRhAppendPlainFormFields(formData, formFields);
     xiaoliangRhAppendMultipartBytes(formData, String(fileFieldName || "file").trim() || "file", xiaoliangRhBytesFromBase64Payload(fileBase64), mimeType, fileName);
-    return xiaoliangRhPostMultipart(reqUrl, formData, extraHeaders);
+    return xiaoliangRhPostMultipart(reqUrl, formData, extraHeaders, timeoutMs);
 }
 
 async function xiaoliangRhFetchMultipartMany(args) {
-    const [reqUrl, formFields = {}, fileParts = [], extraHeaders = {}] = args;
+    const [reqUrl, formFields = {}, fileParts = [], extraHeaders = {}, timeoutMs] = args;
     const formData = new FormData();
     xiaoliangRhAppendPlainFormFields(formData, formFields);
     for (const part of Array.isArray(fileParts) ? fileParts : []) {
@@ -1317,17 +1596,23 @@ async function xiaoliangRhFetchMultipartMany(args) {
             String(part?.fileName || "image.png").trim() || "image.png"
         );
     }
-    return xiaoliangRhPostMultipart(reqUrl, formData, extraHeaders);
+    return xiaoliangRhPostMultipart(reqUrl, formData, extraHeaders, timeoutMs);
 }
 
 async function xiaoliangRhFetchMultipartUploadSession(args) {
-    const [reqUrl, formFields = {}, uploadSessionId, fileName = "image.png", mimeType = "image/png", extraHeaders = {}, fileFieldName = "file"] = args;
+    const [reqUrl, formFields = {}, uploadSessionId, fileName = "image.png", mimeType, extraHeaders = {}, fileFieldName = "file", timeoutMs] = args;
     const taken = peekUploadSession(String(uploadSessionId || ""));
     if (!taken) return { __xlrhError: "uploadSession 无效或已过期" };
     const formData = new FormData();
     xiaoliangRhAppendPlainFormFields(formData, formFields);
-    xiaoliangRhAppendMultipartBytes(formData, String(fileFieldName || "file").trim() || "file", taken.bytes, mimeType || taken.mimeType, fileName);
-    return xiaoliangRhPostMultipart(reqUrl, formData, extraHeaders);
+    xiaoliangRhAppendMultipartBytes(
+        formData,
+        String(fileFieldName || "file").trim() || "file",
+        taken.bytes,
+        taken.mimeType || mimeType || "image/png",
+        fileName
+    );
+    return xiaoliangRhPostMultipart(reqUrl, formData, extraHeaders, timeoutMs);
 }
 
 function xiaoliangRhExtractStreamText(line) {
@@ -1345,7 +1630,7 @@ function xiaoliangRhExtractStreamText(line) {
 
 async function xiaoliangRhCollectTextStream(resp, streamId, sendToWebview) {
     const reader = resp.body?.getReader?.();
-    if (!reader) return resp.text().catch(() => "");
+    if (!reader) return resp.text();
     const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
     let body = "";
     let pending = "";
@@ -1377,7 +1662,9 @@ async function xiaoliangRhHostFetchStream(reqUrl, opts = {}, sendToWebview) {
         if (!resp.ok) {
             return { ok: false, status: resp.status, statusText: resp.statusText || "", body: await resp.text().catch(() => "") };
         }
-        return { ok: true, status: resp.status, statusText: resp.statusText || "", body: await xiaoliangRhCollectTextStream(resp, opts.streamId, sendToWebview) };
+        const body = await xiaoliangRhCollectTextStream(resp, opts.streamId, sendToWebview);
+        if (controller?.signal?.aborted) throw new Error("请求超时");
+        return { ok: true, status: resp.status, statusText: resp.statusText || "", body };
     } catch (error) {
         if (error?.name === "AbortError") throw new Error("请求超时");
         throw error;
@@ -1455,8 +1742,156 @@ async function encodeJPEGFromRGBAWithCanvasHost(w, h, rgbaData, quality = 0.92) 
     throw new Error("jpeg export unavailable");
 }
 
+async function xiaoliangRhReadPixelsRgbaSafe(app, imaging, doc, options) {
+    const pixelResult = await xiaoliangRhGetPixelsWithDepthFallback(app, imaging, doc, options);
+    const imageData = pixelResult?.imageData;
+    if (!imageData) throw new Error("无法获取像素数据");
+    try {
+        const pw = imageData.width;
+        const ph = imageData.height;
+        const components = imageData.components;
+        const raw8 = xiaoliangRhTypedPixelsToByteArray(await xiaoliangRhGetImageDataBuffer(imageData), pw * ph * components);
+        const rgba = xiaoliangRhPixelsToRgba(raw8, components, pw, ph);
+        // Copy into an owned JS buffer before disposing native imageData to prevent use-after-dispose races.
+        const rgbaData = rgba === raw8 ? new Uint8Array(rgba) : rgba;
+        return { rgbaData, width: pw, height: ph };
+    } finally {
+        try { imageData.dispose?.(); } catch (_) {}
+    }
+}
+
+function xiaoliangRhBatchPlayHasError(reply) {
+    return Array.isArray(reply) && reply.some((item) => item && (item._obj === "error" || (typeof item.message === "string" && item.message.trim())));
+}
+
+function xiaoliangRhRgbaHasVisibleAlpha(rgbaData) {
+    if (!rgbaData || rgbaData.length < 4) return false;
+    const pixelCount = Math.floor(rgbaData.length / 4);
+    const step = Math.max(1, Math.floor(pixelCount / 4096));
+    for (let px = 0; px < pixelCount; px += step) {
+        if (rgbaData[px * 4 + 3] > 0) return true;
+    }
+    return rgbaData[pixelCount * 4 - 1] > 0;
+}
+
+function xiaoliangRhFindSingleOpaqueVisiblePixelLayer(doc, bounds) {
+    try {
+        const layers = Array.from(doc?.layers || []);
+        const visible = layers.filter((layer) => layer && layer.visible !== false);
+        if (visible.length !== 1) return null;
+        const layer = visible[0];
+        if (layer.id == null) return null;
+        const kind = String(layer.kind || "").toLowerCase();
+        if (!layer.isBackgroundLayer && kind && kind !== "pixel" && kind !== "normal") return null;
+        if (layer.opacity != null && Number(layer.opacity) < 100) return null;
+        if (layer.fillOpacity != null && Number(layer.fillOpacity) < 100) return null;
+        if (layer.hasMask === true || layer.userMaskEnabled === true) return null;
+        if (layer.layerEffects?.enabled || (Array.isArray(layer.effects) && layer.effects.length > 0)) return null;
+        const blend = String(layer.blendMode || "").toLowerCase();
+        if (blend && blend !== "normal") return null;
+        const lb = xiaoliangRhRectFromPsBounds(layer.bounds, { requirePositive: true });
+        if (lb && bounds && (lb.left > bounds.left || lb.top > bounds.top || lb.right < bounds.right || lb.bottom < bounds.bottom)) {
+            return null;
+        }
+        return layer;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function xiaoliangRhSelectLayersByIds(layerIds) {
+    const ids = (Array.isArray(layerIds) ? layerIds : []).map(Number).filter(Number.isFinite);
+    if (!ids.length) return;
+    try {
+        await photoshop.action.batchPlay(
+            ids.map((layerId, index) => ({
+                _obj: "select",
+                _target: [{ _ref: "layer", _id: layerId }],
+                makeVisible: false,
+                ...(index > 0 ? { selectionModifier: { _enum: "selectionModifierType", _value: "addToSelection" } } : {}),
+            })),
+            { synchronousExecution: true }
+        );
+    } catch (_) {}
+}
+
+async function xiaoliangRhReadCanvasWithCpuFallback({ app, imaging, doc, baseOptions, bounds, executionContext }) {
+    const singleLayer = xiaoliangRhFindSingleOpaqueVisiblePixelLayer(doc, bounds);
+    if (singleLayer) {
+        try {
+            const direct = await xiaoliangRhReadPixelsRgbaSafe(app, imaging, doc, { ...baseOptions, layerID: Number(singleLayer.id) });
+            if (!detectPsTileCorruption(direct.rgbaData, direct.width, direct.height).corrupted) {
+                return direct;
+            }
+        } catch (error) {
+            console.warn("[XiaoLiangRH Capture] single-layer fallback failed:", error);
+        }
+    }
+
+    const prevActiveIds = (doc.activeLayers || []).map((layer) => layer?.id).filter((id) => id != null);
+    const prevSelection = await xiaoliangRhReadActiveSelectionRect(app, doc, { allowDomFallback: false });
+    let historyId = null;
+    const tempLayerIds = new Set();
+    try {
+        if (executionContext?.hostControl?.suspendHistory) {
+            historyId = await executionContext.hostControl.suspendHistory({
+                documentID: doc.id,
+                name: "XiaoLiangRH Capture Recovery",
+            });
+        }
+        if (prevSelection) {
+            await xiaoliangRhClearSelectionBeforePlace(photoshop.action.batchPlay, "[XiaoLiangRH Capture]");
+        }
+        const topLayerId = doc.layers?.[0]?.id;
+        if (topLayerId != null) await xiaoliangRhSelectLayersByIds([topLayerId]);
+        const makeReply = await photoshop.action.batchPlay(
+            [{ _obj: "make", _target: [{ _ref: "layer" }] }],
+            { synchronousExecution: true }
+        );
+        const createdLayer = doc.activeLayers?.[0];
+        if (xiaoliangRhBatchPlayHasError(makeReply) || !createdLayer || createdLayer.id == null || createdLayer.id === topLayerId) {
+            return null;
+        }
+        let tempLayerId = Number(createdLayer.id);
+        tempLayerIds.add(tempLayerId);
+        const mergeReply = await photoshop.action.batchPlay(
+            [{ _obj: "mergeVisible", duplicate: true }],
+            { synchronousExecution: true }
+        );
+        if (xiaoliangRhBatchPlayHasError(mergeReply)) return null;
+        const stampedLayer = doc.activeLayers?.[0];
+        if (!stampedLayer || stampedLayer.id == null || stampedLayer.id === topLayerId) return null;
+        if (Number(stampedLayer.id) !== tempLayerId) {
+            tempLayerId = Number(stampedLayer.id);
+            tempLayerIds.add(tempLayerId);
+        }
+        const captured = await xiaoliangRhReadPixelsRgbaSafe(app, imaging, doc, { ...baseOptions, layerID: tempLayerId });
+        if (!captured?.rgbaData?.length || !xiaoliangRhRgbaHasVisibleAlpha(captured.rgbaData)) return null;
+        return captured;
+    } catch (error) {
+        console.warn("[XiaoLiangRH Capture] stamped-layer CPU fallback failed:", error);
+        return null;
+    } finally {
+        for (const id of tempLayerIds) {
+            try {
+                await photoshop.action.batchPlay(
+                    [{ _obj: "delete", _target: [{ _ref: "layer", _id: id }] }],
+                    { synchronousExecution: true }
+                );
+            } catch (_) {}
+        }
+        await xiaoliangRhSelectLayersByIds(prevActiveIds);
+        if (prevSelection) {
+            try { await xiaoliangRhRestoreSelectionRect(prevSelection); } catch (_) {}
+        }
+        if (historyId != null && executionContext?.hostControl?.resumeHistory) {
+            try { await executionContext.hostControl.resumeHistory(historyId, false); } catch (_) {}
+        }
+    }
+}
+
 /** Shared capture implementation; must run inside executeAsModal. */
-async function xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts) {
+async function xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts, executionContext = null) {
     const app = photoshop.app;
     const imaging = photoshop.imaging;
     const doc = app.activeDocument;
@@ -1476,8 +1911,7 @@ async function xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts) {
         targetSize,
         componentSize: 8,
         colorSpace: "RGB",
-        applyAlpha: true,
-        hasAlpha: true,
+        applyAlpha: false,
     };
     if (mode === "layer" && layerID != null) {
         const idNum = Number(layerID);
@@ -1488,14 +1922,26 @@ async function xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts) {
             options.colorProfile = "sRGB IEC61966-2.1";
         }
     } catch (e) {}
-    const pixelResult = await xiaoliangRhGetPixelsWithDepthFallback(app, imaging, doc, options);
-    const imageData = pixelResult.imageData;
-    const pw = imageData.width;
-    const ph = imageData.height;
-    const components = imageData.components;
-    const raw8 = xiaoliangRhTypedPixelsToByteArray(await xiaoliangRhGetImageDataBuffer(imageData), pw * ph * components);
-    let rgbaData = xiaoliangRhPixelsToRgba(raw8, components, pw, ph);
-    Promise.resolve().then(() => { try { imageData.dispose?.(); } catch (e) {} });
+    let { rgbaData, width: pw, height: ph } = await xiaoliangRhReadPixelsRgbaSafe(app, imaging, doc, options);
+    if (mode === "canvas") {
+        const tileCheck = detectPsTileCorruption(rgbaData, pw, ph);
+        if (tileCheck.corrupted) {
+            console.warn(`[XiaoLiangRH Capture] detected PS tile corruption (${tileCheck.reason}), running CPU fallback read`);
+            const recovered = await xiaoliangRhReadCanvasWithCpuFallback({
+                app,
+                imaging,
+                doc,
+                baseOptions: options,
+                bounds,
+                executionContext,
+            });
+            if (recovered?.rgbaData?.length) {
+                rgbaData = recovered.rgbaData;
+                pw = recovered.width;
+                ph = recovered.height;
+            }
+        }
+    }
     if (mode === "layer" && layerID) {
         if (!splitMaskMode) {
             try {
@@ -1511,16 +1957,19 @@ async function xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts) {
     let maskMin = -1;
     let maskMax = -1;
     if (splitMaskMode && mode === "layer" && layerID) {
+        let mask = null;
         try {
-            const mask = await xiaoliangRhReadLayerMaskGray({ imaging, docId: doc.id, layerID, bounds, targetSize, width: pw, height: ph });
-            if (mask?.gray) {
-                if (mask.max === 0) throw new Error("Layer mask is fully black; upload blocked");
-                xiaoliangRhApplyGrayMaskToAlpha(rgbaData, mask.gray, "replace");
-                maskMin = mask.min;
-                maskMax = mask.max;
-                maskUploadBase64 = xiaoliangRhMaskUploadBase64(pw, ph, mask.gray);
-            }
-        } catch (e3) { console.warn("[Mask split upload]", e3); }
+            mask = await xiaoliangRhReadLayerMaskGray({ imaging, docId: doc.id, layerID, bounds, targetSize, width: pw, height: ph });
+        } catch (e3) {
+            console.warn("[Mask split upload]", e3);
+        }
+        if (mask?.gray) {
+            if (mask.max === 0) throw new Error("Layer mask is fully black; upload blocked");
+            xiaoliangRhApplyGrayMaskToAlpha(rgbaData, mask.gray, "replace");
+            maskMin = mask.min;
+            maskMax = mask.max;
+            maskUploadBase64 = xiaoliangRhMaskUploadBase64(pw, ph, mask.gray);
+        }
         if (!maskUploadBase64) {
             const fallbackMask = xiaoliangRhWhiteMaskUpload(pw, ph);
             maskUploadBase64 = fallbackMask.uploadBase64;
@@ -1610,15 +2059,24 @@ async function xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts) {
 }
 
 export function setupBridge(webviewEl) {
-    if (webviewEl) _xiaoliangRhBridgeMainWebviewEl = webviewEl;
+    if (!webviewEl || webviewEl === _xiaoliangRhBridgeWebviewListenerTarget) return;
+    if (_xiaoliangRhBridgeStoredHandleMessage) xiaoliangRhCleanupPanelBridge();
+    _xiaoliangRhBridgeMainWebviewEl = webviewEl;
 
-    const sendToWebview = (msg) => xiaoliangRhBridgePostToMainApp(msg);
+    const inFlight = new Set();
+    const sendToWebview = (msg) => {
+        if (_xiaoliangRhBridgeStoredHandleMessage === handleMessage) xiaoliangRhBridgePostToMainApp(msg);
+    };
 
     const handleMessage = async (e) => {
+        if (_xiaoliangRhBridgeStoredHandleMessage !== handleMessage) return;
         const request = normalizeXlrhBridgeRequest(e.data);
         if (!request) return;
 
         const { id, method, args } = request;
+        // UXP may deliver the same request through both listeners.
+        if (inFlight.has(id)) return;
+        inFlight.add(id);
         let result, error;
 
         try {
@@ -1647,6 +2105,15 @@ export function setupBridge(webviewEl) {
                 case "storage.writeSettings": {
                     const [content] = args;
                     result = await xiaoliangRhWriteSettingsText(content);
+                    break;
+                }
+                case "storage.migrateSettingsSecrets": {
+                    result = await xiaoliangRhMigrateSettingsSecrets();
+                    break;
+                }
+                case "storage.writeSecureSettings": {
+                    const [bundle] = args;
+                    result = await xiaoliangRhWriteSecureSettingsBundle(bundle);
                     break;
                 }
                 case "storage.quarantineAndResetSettings": {
@@ -1760,9 +2227,13 @@ export function setupBridge(webviewEl) {
                     const [fileSessionToken] = args;
                     await photoshop.core.executeAsModal(
                         async () => {
-                            await photoshop.action.batchPlay([
+                            const openReply = await photoshop.action.batchPlay([
                                 { _obj: "open", null: { _path: fileSessionToken, _kind: "local" } },
                             ], { synchronousExecution: false });
+                            if (xiaoliangRhBatchPlayHasError(openReply)) {
+                                const errMsg = Array.isArray(openReply) ? openReply.find((item) => item?.message)?.message : "";
+                                throw new Error(errMsg || "打开图片文档失败");
+                            }
                         },
                         { commandName: "打开图片为新文档" }
                     );
@@ -1819,26 +2290,29 @@ export function setupBridge(webviewEl) {
                     const readGroupPlacementBounds = async () => {
                         const savedRect = toPlacementRect(savedBounds);
                         if (savedRect) return savedRect;
-                        const docReply = await batchPlay(
-                            [
-                                { _obj: "get", _target: [{ _property: "width" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] },
-                                { _obj: "get", _target: [{ _property: "height" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] },
-                            ],
-                            { synchronousExecution: false }
-                        );
-                        const width = Math.max(1, Math.round(hostNumber(docReply?.[0]?.width) || 0));
-                        const height = Math.max(1, Math.round(hostNumber(docReply?.[1]?.height) || 0));
-                        return { top: 0, left: 0, bottom: height, right: width, width, height, centerX: width / 2, centerY: height / 2 };
+                        return await xiaoliangRhReadCanvasBoundsFromPs(batchPlay);
                     };
                     const finalGroupName = (typeof groupName === "string" && groupName.trim()) ? groupName.trim() : "小梁图修";
                     const placeMaskWarnGrp = [];
                     await photoshop.core.executeAsModal(async () => {
                         const group = await doc.createLayerGroup({ name: finalGroupName });
                         const selBounds = await readGroupPlacementBounds();
+                        const canvasBounds = await xiaoliangRhReadCanvasBoundsFromPs(batchPlay);
                         const { ElementPlacement } = require("photoshop").constants;
                         await xiaoliangRhMoveGroupToDocumentRoot(doc, group, ElementPlacement, "[PlaceFilesIntoGroup]");
+                        let lastSubcanvasSelBounds = !isFullCanvasSelBounds(selBounds, canvasBounds.width, canvasBounds.height)
+                            ? selBounds
+                            : null;
                         for (let i = 0; i < fileNames.length; i++) {
-                            const fileName = fileNames[i];
+                            const entry = fileNames[i];
+                            const fileName = typeof entry === "string" ? entry : entry?.fileName;
+                            if (!fileName) continue;
+                            const hasOwnBounds = Boolean(entry && typeof entry === "object" && Object.prototype.hasOwnProperty.call(entry, "bounds"));
+                            const entryBounds = hasOwnBounds ? toPlacementRect(entry.bounds) : null;
+                            const targetBounds = entryBounds || (hasOwnBounds ? canvasBounds : selBounds);
+                            if (!isFullCanvasSelBounds(targetBounds, canvasBounds.width, canvasBounds.height)) {
+                                lastSubcanvasSelBounds = targetBounds;
+                            }
                             await xiaoliangRhPlaceFolderImageIntoGroup({
                                 storageFs: fs,
                                 folder,
@@ -1847,7 +2321,7 @@ export function setupBridge(webviewEl) {
                                 doc,
                                 group,
                                 ElementPlacement,
-                                targetBounds: selBounds,
+                                targetBounds,
                                 placeOpts,
                                 warnings: placeMaskWarnGrp,
                                 logTag: "[PlaceFilesIntoGroup]",
@@ -1856,7 +2330,7 @@ export function setupBridge(webviewEl) {
                         await maybeRestoreRectangularSelectionAfterPlace(batchPlay, {
                             placeOpts,
                             activeDoc: doc,
-                            selBounds,
+                            selBounds: lastSubcanvasSelBounds || selBounds,
                         });
                     }, { commandName: "置入多图到图层组" });
                     result = { ok: true, ...(placeMaskWarnGrp.length ? { maskWarning: placeMaskWarnGrp.join("; ") } : {}) };
@@ -1953,79 +2427,117 @@ export function setupBridge(webviewEl) {
                         if (typeof v === "object" && v && "_value" in v) return Number(v._value);
                         return Number(v);
                     };
+                    let outFile = null;
                     try {
                         await photoshop.core.executeAsModal(async () => {
                             const origDoc = app.activeDocument;
-                            await photoshop.action.batchPlay([{ _obj: "open", null: { _path: tempToken, _kind: "local" } }], { synchronousExecution: true });
-                            const tempDoc = app.activeDocument;
-                            if (!tempDoc) throw new Error("打开临时图片失败");
-                            const origW = toNum(tempDoc.width);
-                            const origH = toNum(tempDoc.height);
-                            if (isNaN(origW) || origW <= 0 || isNaN(origH) || origH <= 0) throw new Error("无法获取图片尺寸");
-                            const scale = Math.min((targetWidth || 300) / origW, 1);
-                            const newW = Math.round(origW * scale);
-                            const newH = Math.round(origH * scale);
-                            if (scale < 1) {
-                                await photoshop.action.batchPlay([{
-                                    _obj: "imageSize",
-                                    width: { _unit: "pixelsUnit", _value: newW },
-                                    height: { _unit: "pixelsUnit", _value: newH },
-                                    scaleStyles: true,
-                                    constrainProportions: true,
-                                    interfaceIconFrameDimmed: { _enum: "interpolationType", _value: "bicubic" },
+                            const origDocId = origDoc != null ? (toNum(origDoc.id) || origDoc.id) : null;
+                            let openedTempDocId = null;
+                            try {
+                                const openReply = await photoshop.action.batchPlay([{ _obj: "open", null: { _path: tempToken, _kind: "local" } }], { synchronousExecution: true });
+                                const tempDoc = app.activeDocument;
+                                if (xiaoliangRhBatchPlayHasError(openReply) || !tempDoc) throw new Error("打开临时图片失败");
+                                const tempDocId = toNum(tempDoc.id) || tempDoc.id;
+                                if (origDocId != null && tempDocId === origDocId) {
+                                    throw new Error("未能切换到临时图片文档，已阻止修改原文档");
+                                }
+                                if (tempDocId != null) {
+                                    openedTempDocId = tempDocId;
+                                }
+                                const origW = toNum(tempDoc.width);
+                                const origH = toNum(tempDoc.height);
+                                if (isNaN(origW) || origW <= 0 || isNaN(origH) || origH <= 0) throw new Error("无法获取图片尺寸");
+                                const scale = Math.min((targetWidth || 300) / origW, 1);
+                                const newW = Math.max(1, Math.round(origW * scale));
+                                const newH = Math.max(1, Math.round(origH * scale));
+                                if (scale < 1) {
+                                    await photoshop.action.batchPlay([{
+                                        _obj: "imageSize",
+                                        width: { _unit: "pixelsUnit", _value: newW },
+                                        height: { _unit: "pixelsUnit", _value: newH },
+                                        scaleStyles: true,
+                                        constrainProportions: true,
+                                        interfaceIconFrameDimmed: { _enum: "interpolationType", _value: "bicubic" },
+                                    }], { synchronousExecution: true });
+                                }
+                                await photoshop.action.batchPlay([{ _obj: "flattenImage" }], { synchronousExecution: true });
+                                const effectiveRadius = (blurRadius != null && blurRadius >= 0) ? blurRadius : 20;
+                                if (effectiveRadius > 0) {
+                                    await photoshop.action.batchPlay([{ _obj: "gaussianBlur", radius: { _unit: "pixelsUnit", _value: effectiveRadius } }], { synchronousExecution: true });
+                                }
+                                const outFileName = "_xiaoliang_rh_blur_out_" + Date.now() + ".jpg";
+                                outFile = await tempFolder.createFile(outFileName, { overwrite: true });
+                                const outToken = await fs2.createSessionToken(outFile);
+                                const saveReply = await photoshop.action.batchPlay([{
+                                    _obj: "save",
+                                    as: { _obj: "JPEG", extendedQuality: 6, matteColor: { _enum: "matteColor", _value: "none" } },
+                                    in: { _path: outToken, _kind: "local" },
+                                    copy: true,
+                                    lowerCase: true,
                                 }], { synchronousExecution: true });
+                                if (xiaoliangRhBatchPlayHasError(saveReply)) {
+                                    const errMsg = Array.isArray(saveReply) ? saveReply.find((item) => item?.message)?.message : "";
+                                    throw new Error(errMsg || "保存临时模糊图失败");
+                                }
+                                const outData = await outFile.read({ format: formats.binary });
+                                const outBytes = outData instanceof Uint8Array ? outData : new Uint8Array(outData || []);
+                                if (outBytes.length === 0) throw new Error("保存的临时模糊图为空");
+                                blurredDataUrl = "data:image/jpeg;base64," + btoa(_uint8ToBinaryFallback(outBytes));
+                            } finally {
+                                if (openedTempDocId != null && xiaoliangRhDocumentExists(openedTempDocId)) {
+                                    try {
+                                        let curDocId = app.activeDocument ? (toNum(app.activeDocument.id) || app.activeDocument.id) : null;
+                                        if (curDocId !== openedTempDocId) {
+                                            await photoshop.action.batchPlay([{ _obj: "select", null: { _ref: [{ _ref: "document", _id: openedTempDocId }] } }], { synchronousExecution: true });
+                                            curDocId = app.activeDocument ? (toNum(app.activeDocument.id) || app.activeDocument.id) : null;
+                                        }
+                                        if (curDocId === openedTempDocId) {
+                                            await photoshop.action.batchPlay([{ _obj: "close", saving: { _enum: "yesNo", _value: "no" } }], { synchronousExecution: true });
+                                        }
+                                    } catch (_) {}
+                                }
+                                if (origDocId != null && !isNaN(origDocId)) {
+                                    try {
+                                        await photoshop.action.batchPlay([{ _obj: "select", null: { _ref: [{ _ref: "document", _id: origDocId }] } }], { synchronousExecution: true });
+                                    } catch (_) {}
+                                }
                             }
-                            await photoshop.action.batchPlay([{ _obj: "flattenImage" }], { synchronousExecution: true });
-                            const effectiveRadius = (blurRadius != null && blurRadius >= 0) ? blurRadius : 20;
-                            if (effectiveRadius > 0) {
-                                await photoshop.action.batchPlay([{ _obj: "gaussianBlur", radius: { _unit: "pixelsUnit", _value: effectiveRadius } }], { synchronousExecution: true });
-                            }
-                            const outFileName = "_xiaoliang_rh_blur_out_" + Date.now() + ".jpg";
-                            const outFile = await tempFolder.createFile(outFileName, { overwrite: true });
-                            const outToken = await fs2.createSessionToken(outFile);
-                            await photoshop.action.batchPlay([{
-                                _obj: "save",
-                                as: { _obj: "JPEG", extendedQuality: 6, matteColor: { _enum: "matteColor", _value: "none" } },
-                                in: { _path: outToken, _kind: "local" },
-                                copy: true,
-                                lowerCase: true,
-                            }], { synchronousExecution: true });
-                            await photoshop.action.batchPlay([{ _obj: "close", saving: { _enum: "yesNo", _value: "no" } }], { synchronousExecution: true });
-                            if (origDoc != null) {
-                                try {
-                                    const docId = toNum(origDoc.id) || origDoc.id;
-                                    if (docId != null && !isNaN(docId)) {
-                                        await photoshop.action.batchPlay([{ _obj: "select", null: { _ref: [{ _ref: "document", _id: docId }] } }], { synchronousExecution: true });
-                                    }
-                                } catch (e) {}
-                            }
-                            const outData = await outFile.read({ format: formats.binary });
-                            const outBytes = outData instanceof Uint8Array ? outData : new Uint8Array(outData || []);
-                            blurredDataUrl = "data:image/jpeg;base64," + btoa(_uint8ToBinaryFallback(outBytes));
-                            try { await outFile.delete(); } catch (e) {}
                         }, { commandName: "生成模糊背景" });
                     } catch (err) {
                         console.error("[psBlur] Error:", err);
                         throw err;
+                    } finally {
+                        if (outFile) {
+                            try { await outFile.delete(); } catch (_) {}
+                        }
+                        try { await tempFile.delete(); } catch (_) {}
                     }
-                    try { await tempFile.delete(); } catch (e) {}
                     result = blurredDataUrl;
                     break;
                 }
                 case "ps.imaging.getLayerMask": {
                     const [opts] = args;
-                    const maskResult = await photoshop.imaging.getLayerMask(opts);
-                    if (!maskResult?.imageData) { result = null; break; }
-                    const imgData = maskResult.imageData;
-                    let maskData;
-                    if (typeof imgData.getData === "function") {
-                        maskData = await imgData.getData({});
-                    } else if (imgData.data?.length) {
-                        maskData = imgData.data;
-                    } else { result = null; break; }
-                    const arr = maskData instanceof Uint8Array ? maskData : new Uint8Array(maskData);
-                    result = { base64: btoa(_uint8ToBinaryFallback(arr)), width: imgData.width, height: imgData.height };
-                    try { imgData.dispose?.(); } catch (e) {}
+                    result = await photoshop.core.executeAsModal(async () => {
+                        const maskResult = await photoshop.imaging.getLayerMask(opts);
+                        if (!maskResult?.imageData) return null;
+                        const imgData = maskResult.imageData;
+                        try {
+                            let maskData;
+                            if (typeof imgData.getData === "function") {
+                                maskData = await imgData.getData({});
+                            } else if (imgData.data?.length) {
+                                maskData = imgData.data;
+                            } else {
+                                return null;
+                            }
+                            const w = Math.max(1, Number(imgData.width) || 1);
+                            const h = Math.max(1, Number(imgData.height) || 1);
+                            const arr = xiaoliangRhTypedPixelsToByteArray(maskData, w * h);
+                            return { base64: btoa(_uint8ToBinaryFallback(arr)), width: w, height: h };
+                        } finally {
+                            try { imgData.dispose?.(); } catch (_) {}
+                        }
+                    }, { commandName: "读取图层蒙版" });
                     break;
                 }
                 case "shell.openPath": {
@@ -2051,6 +2563,14 @@ export function setupBridge(webviewEl) {
                 }
                 case "network.fetch": {
                     result = await xiaoliangRhHostFetch(args[0], args[1] || {});
+                    break;
+                }
+                case "network.fetchCancellable": {
+                    result = await xiaoliangRhRunCancellableFetchBridgeJob(args[0], args[1] || {}, id);
+                    break;
+                }
+                case "network.fetchCancel": {
+                    result = xiaoliangRhCancelFetchBridgeJob(args[0]);
                     break;
                 }
                 case "network.fetchFormData": {
@@ -2160,6 +2680,7 @@ export function setupBridge(webviewEl) {
                             ok: true,
                             uploadSessionId,
                             mimeType: mime,
+                            uploadFormat: mime === "image/jpeg" ? "jpeg" : "png",
                             uploadWidth: dims.width,
                             uploadHeight: dims.height,
                             uploadByteLength: bytes.length,
@@ -2384,23 +2905,8 @@ export function setupBridge(webviewEl) {
                             let b;
                             const docW = Math.max(1, Math.round(toNum(doc.width) || 0));
                             const docH = Math.max(1, Math.round(toNum(doc.height) || 0));
-                            const sel = doc.selection;
-                            if (sel && sel.bounds) {
-                                b = {
-                                    left: Math.floor(toNum(sel.bounds.left) || 0),
-                                    top: Math.floor(toNum(sel.bounds.top) || 0),
-                                    right: Math.ceil(toNum(sel.bounds.right) || 0),
-                                    bottom: Math.ceil(toNum(sel.bounds.bottom) || 0),
-                                };
-                                b = {
-                                    left: Math.max(0, Math.min(b.left, docW - 1)),
-                                    top: Math.max(0, Math.min(b.top, docH - 1)),
-                                    right: Math.max(b.left + 1, Math.min(b.right, docW)),
-                                    bottom: Math.max(b.top + 1, Math.min(b.bottom, docH)),
-                                };
-                            } else {
-                                b = { left: 0, top: 0, right: docW, bottom: docH };
-                            }
+                            const selRect = xiaoliangRhRectFromPsBounds(doc.selection?.bounds, { requirePositive: true });
+                            b = selRect ? xiaoliangRhClampRectToDocument(selRect, docW, docH) : { left: 0, top: 0, right: docW, bottom: docH };
                             let lid = null;
                             ({ bounds: b, layerID: lid } = await xiaoliangRhApplyLayerScopeToCapture(app, doc, b, docW, docH, mode));
                             return {
@@ -2439,18 +2945,13 @@ export function setupBridge(webviewEl) {
                         result = { previewBase64: null };
                         break;
                     }
-                    const docW = Math.max(1, Math.round(toNum(doc.width) || 0));
-                    const docH = Math.max(1, Math.round(toNum(doc.height) || 0));
-                    b = {
-                        left: Math.max(0, Math.min(b.left, docW - 1)),
-                        top: Math.max(0, Math.min(b.top, docH - 1)),
-                        right: Math.max(b.left + 1, Math.min(b.right, docW)),
-                        bottom: Math.max(b.top + 1, Math.min(b.bottom, docH)),
-                    };
                     if (b.right <= b.left || b.bottom <= b.top) {
                         result = { previewBase64: null };
                         break;
                     }
+                    const docW = Math.max(1, Math.round(toNum(doc.width) || 0));
+                    const docH = Math.max(1, Math.round(toNum(doc.height) || 0));
+                    b = xiaoliangRhClampRectToDocument(b, docW, docH);
                     const captureResult = await photoshop.core.executeAsModal(
                         async () => {
                             const app = photoshop.app;
@@ -2458,8 +2959,10 @@ export function setupBridge(webviewEl) {
                             const document = app.activeDocument;
                             if (!document) throw new Error("No active document");
                             xiaoliangRhAssertPreviewReadableMode(document);
+                            const activeSize = xiaoliangRhDocumentPixelSize(document);
+                            const clampedB = xiaoliangRhClampRectToDocument(b, activeSize.width, activeSize.height);
                             return {
-                                previewBase64: await xiaoliangRhCaptureRgbPreviewPng({ app, imaging, doc: document, bounds: b, maxSize }),
+                                previewBase64: await xiaoliangRhCaptureRgbPreviewPng({ app, imaging, doc: document, bounds: clampedB, maxSize }),
                             };
                         },
                         { commandName: "Preview Capture Bounds" }
@@ -2469,8 +2972,8 @@ export function setupBridge(webviewEl) {
                 }
                 case "ps.captureSelection": {
                     const [mode, sizeOpts] = args;
-                    result = await photoshop.core.executeAsModal(async () => {
-                        return await xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts);
+                    result = await photoshop.core.executeAsModal(async (executionContext) => {
+                        return await xiaoliangRhExecutePsCaptureSelectionModalCore(mode, sizeOpts, executionContext);
                     }, { commandName: "Capture" });
                     break;
                 }
@@ -2484,6 +2987,7 @@ export function setupBridge(webviewEl) {
                     }
                     const nextSessionId = putUploadSession(source.bytes, source.mimeType || "image/png", {
                         ...(source.meta || {}),
+                        retainUntilRelease: false,
                         clonedFrom: sourceSessionId,
                     });
                     result = { uploadSessionId: nextSessionId, mimeType: source.mimeType || "image/png" };
@@ -2578,32 +3082,59 @@ export function setupBridge(webviewEl) {
                         let usedStampVisible = false;
                         const beforeTop = activeDoc.activeLayers?.[0];
                         const beforeTopId = beforeTop != null && typeof beforeTop.id === "number" ? beforeTop.id : null;
+                        let createdLayerId = null;
+                        let prevUpscaleSel = null;
                         try {
-                            await batchPlay([{ _obj: "mergeLayersNew" }], { synchronousExecution: true });
-                            const afterTop = activeDoc.activeLayers?.[0];
-                            stampLayer = afterTop;
-                            if (stampLayer && beforeTopId != null && stampLayer.id === beforeTopId) {
-                                console.warn("[Upscale] mergeLayersNew 未产生新顶层（id 未变），回退 getPixels+置入");
+                            prevUpscaleSel = await xiaoliangRhReadSelectionBoundsFromPs(batchPlay, "[Upscale]");
+                            if (prevUpscaleSel) await xiaoliangRhClearSelectionBeforePlace(batchPlay, "[Upscale]");
+                            try {
+                                const topLayerId = activeDoc.layers?.[0]?.id;
+                                if (topLayerId != null) await xiaoliangRhSelectLayersByIds([topLayerId]);
+                                const makeReply = await batchPlay([{ _obj: "make", _target: [{ _ref: "layer" }] }], { synchronousExecution: true });
+                                const createdLayer = activeDoc.activeLayers?.[0];
+                                if (xiaoliangRhBatchPlayHasError(makeReply) || !createdLayer || typeof createdLayer.id !== "number" || createdLayer.id === beforeTopId || createdLayer.id === topLayerId) {
+                                    throw new Error("新建盖印图层失败");
+                                }
+                                createdLayerId = createdLayer.id;
+                                const mergeReply = await batchPlay([{ _obj: "mergeVisible", duplicate: true }], { synchronousExecution: true });
+                                if (xiaoliangRhBatchPlayHasError(mergeReply)) {
+                                    throw new Error("mergeVisible 返回错误");
+                                }
+                                const afterTop = activeDoc.activeLayers?.[0];
+                                const afterBounds = xiaoliangRhRectFromPsBounds(afterTop?.bounds, { requirePositive: true });
+                                if (!afterTop || typeof afterTop.id !== "number" || afterTop.id === beforeTopId || afterTop.id === topLayerId || !afterBounds) {
+                                    console.warn("[Upscale] mergeVisible 未产生有效盖印图层，回退 getPixels+置入");
+                                    stampLayer = null;
+                                } else {
+                                    stampLayer = afterTop;
+                                    usedStampVisible = true;
+                                    stampMethodOut.value = "mergeVisible";
+                                    await rasterizeLayerIfSmartObject(stampLayer, batchPlay);
+                                }
+                            } catch (stampErr) {
+                                console.warn("[Upscale] mergeVisible(盖印可见) 不可用，回退 getPixels+置入:", stampErr);
                                 stampLayer = null;
-                            } else if (stampLayer) {
-                                usedStampVisible = true;
-                                stampMethodOut.value = "mergeLayersNew";
-                                await rasterizeLayerIfSmartObject(stampLayer, batchPlay);
                             }
-                        } catch (stampErr) {
-                            console.warn("[Upscale] mergeLayersNew(盖印可见) 不可用，回退 getPixels+置入:", stampErr);
-                            stampLayer = null;
-                        }
-                        if (!stampLayer) {
-                            stampLayer = await xiaoliangRhPlaceDocumentSnapshotAsLayer({
-                                activeDoc,
-                                batchPlay,
-                                storageFs: fs,
-                                storageFormats: formats,
-                                logTag: "[Upscale] snapshot stamp",
-                            });
-                            if (stampLayer) {
-                                await rasterizeLayerIfSmartObject(stampLayer, batchPlay);
+                            if (!stampLayer && createdLayerId != null) {
+                                try {
+                                    await batchPlay([{ _obj: "delete", _target: [{ _ref: "layer", _id: createdLayerId }] }], { synchronousExecution: true });
+                                } catch (_) {}
+                            }
+                            if (!stampLayer) {
+                                stampLayer = await xiaoliangRhPlaceDocumentSnapshotAsLayer({
+                                    activeDoc,
+                                    batchPlay,
+                                    storageFs: fs,
+                                    storageFormats: formats,
+                                    logTag: "[Upscale] snapshot stamp",
+                                });
+                                if (stampLayer) {
+                                    await rasterizeLayerIfSmartObject(stampLayer, batchPlay);
+                                }
+                            }
+                        } finally {
+                            if (prevUpscaleSel) {
+                                try { await xiaoliangRhRestoreSelectionRect(prevUpscaleSel); } catch (_) {}
                             }
                         }
                         if (stampLayer) {
@@ -2632,10 +3163,13 @@ export function setupBridge(webviewEl) {
                     const app = photoshop.app;
                     let doc = app.activeDocument;
                     if (docId != null) {
+                        let foundDoc = null;
                         const docs = app.documents;
                         for (let i = 0; i < docs.length; i++) {
-                            if (docs[i].id === docId) { doc = docs[i]; break; }
+                            if (docs[i].id === docId) { foundDoc = docs[i]; break; }
                         }
+                        if (!foundDoc) throw new Error("Document does not exist");
+                        doc = foundDoc;
                     }
                     if (!doc) throw new Error("Document does not exist");
                     const safeNum = (v) => {
@@ -2647,16 +3181,18 @@ export function setupBridge(webviewEl) {
                     const selBounds = xiaoliangRhSelectionBoundsFromRect(bounds);
                     if (!selBounds) throw new Error("无效的 bounds");
 
-                    const match = dataUrl.match(/^data:image\/\w+;base64,(.+)$/);
+                    const match = dataUrl.match(/^data:image\/(\w+);base64,(.+)$/);
                     if (!match) throw new Error("无效的 data URL");
-                    const binary = atob(match[1]);
+                    const tileSubtype = match[1].toLowerCase();
+                    const tileExt = (tileSubtype === "jpeg" || tileSubtype === "jpg") ? ".jpg" : (tileSubtype === "webp" ? ".webp" : ".png");
+                    const binary = atob(match[2]);
                     const bytes = new Uint8Array(binary.length);
                     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
 
                     const tempFolder = await fs.getTemporaryFolder();
                     const ts = Date.now();
                     const rnd = Math.random().toString(36).slice(2, 8);
-                    const tempFileName = "xiaoliang_rh_upscale_tile_" + ts + "_" + rnd + ".png";
+                    const tempFileName = "xiaoliang_rh_upscale_tile_" + ts + "_" + rnd + tileExt;
                     const tempFile = await tempFolder.createFile(tempFileName, { overwrite: true });
                     await tempFile.write(bytes, { format: formats.binary });
 
@@ -2664,45 +3200,55 @@ export function setupBridge(webviewEl) {
                     const batchPlay = photoshop.action.batchPlay;
                     const { ElementPlacement } = require("photoshop").constants;
 
-                    await photoshop.core.executeAsModal(async () => {
-                        if (docId != null && doc.id !== docId) {
-                            await batchPlay([{ _obj: "select", null: { _ref: [{ _ref: "document", _id: docId }] } }], { synchronousExecution: true });
-                        }
-                        const activeDoc = app.activeDocument;
-                        if (!activeDoc) throw new Error("Document unavailable");
-                        await batchPlay([{
-                            _obj: "placeEvent",
-                            null: { _path: token, _kind: "local" },
-                            freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
-                            offset: { _obj: "offset", horizontal: { _unit: "pixelsUnit", _value: 0 }, vertical: { _unit: "pixelsUnit", _value: 0 } },
-                        }], { synchronousExecution: false });
-                        const boundsResult = await batchPlay([
-                            { _obj: "get", _target: [{ _property: "bounds" }, { _ref: "layer", _enum: "ordinal", _value: "targetEnum" }] },
-                        ], { synchronousExecution: false });
-                        const lb = boundsResult?.[0]?.bounds;
-                        if (lb && selBounds) {
-                            const lbLeft = safeNum(lb.left), lbTop = safeNum(lb.top);
-                            const lbRight = safeNum(lb.right), lbBottom = safeNum(lb.bottom);
-                            const layerW = lbRight - lbLeft, layerH = lbBottom - lbTop;
-                            const layerCX = lbLeft + layerW / 2, layerCY = lbTop + layerH / 2;
-                            const scale = Math.min(selBounds.width / layerW, selBounds.height / layerH) * 100;
-                            const offsetX = selBounds.centerX - layerCX, offsetY = selBounds.centerY - layerCY;
-                            await batchPlay([{
-                                _obj: "transform",
-                                freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
-                                offset: { _obj: "offset", horizontal: { _unit: "pixelsUnit", _value: offsetX }, vertical: { _unit: "pixelsUnit", _value: offsetY } },
-                                width: { _unit: "percentUnit", _value: scale },
-                                height: { _unit: "percentUnit", _value: scale },
-                                interfaceIconFrameDimmed: { _enum: "interpolationType", _value: "bicubicAutomatic" },
-                            }], { synchronousExecution: false });
-                        }
-                        const activeLayer = activeDoc.activeLayers?.[0];
-                        if (activeLayer && _upscaleGroupRef) {
-                            try { await activeLayer.move(_upscaleGroupRef, ElementPlacement.PLACEINSIDE); } catch (e) { console.warn("[Upscale] move:", e); }
-                            await sortUpscaleGroupChildrenByTileNumber(_upscaleGroupRef);
-                        }
+                    try {
+                        await photoshop.core.executeAsModal(async () => {
+                            if (docId != null) {
+                                await xiaoliangRhSelectDocumentForPlace(batchPlay, docId);
+                            }
+                            const activeDoc = app.activeDocument;
+                            if (!activeDoc) throw new Error("Document unavailable");
+                            await xiaoliangRhClearSelectionBeforePlace(batchPlay, "[Upscale]");
+                            await xiaoliangRhPlaceSessionToken(batchPlay, token);
+                            const boundsResult = await batchPlay([
+                                { _obj: "get", _target: [{ _property: "bounds" }, { _ref: "layer", _enum: "ordinal", _value: "targetEnum" }] },
+                            ], { synchronousExecution: false });
+                            const lb = boundsResult?.[0]?.bounds;
+                            if (lb && selBounds) {
+                                const lbLeft = safeNum(lb.left), lbTop = safeNum(lb.top);
+                                const lbRight = safeNum(lb.right), lbBottom = safeNum(lb.bottom);
+                                const layerW = lbRight - lbLeft, layerH = lbBottom - lbTop;
+                                if (layerW > 0 && layerH > 0) {
+                                    const layerCX = lbLeft + layerW / 2, layerCY = lbTop + layerH / 2;
+                                    const scale = Math.min(selBounds.width / layerW, selBounds.height / layerH) * 100;
+                                    const offsetX = selBounds.centerX - layerCX, offsetY = selBounds.centerY - layerCY;
+                                    const transformReply = await batchPlay([{
+                                        _obj: "transform",
+                                        freeTransformCenterState: { _enum: "quadCenterState", _value: "QCSAverage" },
+                                        offset: { _obj: "offset", horizontal: { _unit: "pixelsUnit", _value: offsetX }, vertical: { _unit: "pixelsUnit", _value: offsetY } },
+                                        width: { _unit: "percentUnit", _value: scale },
+                                        height: { _unit: "percentUnit", _value: scale },
+                                        interfaceIconFrameDimmed: { _enum: "interpolationType", _value: "bicubicAutomatic" },
+                                    }], { synchronousExecution: false });
+                                    if (xiaoliangRhBatchPlayHasError(transformReply)) {
+                                        const errMsg = Array.isArray(transformReply) ? transformReply.find((item) => item?.message)?.message : "";
+                                        throw new Error(errMsg || "缩放瓦片图层失败");
+                                    }
+                                }
+                            }
+                            const activeLayer = activeDoc.activeLayers?.[0];
+                            const sameDocGroup = _upscaleGroupRef && (!_upscaleGroupRef.document?.id || _upscaleGroupRef.document.id === activeDoc.id);
+                            if (activeLayer && sameDocGroup) {
+                                try {
+                                    await activeLayer.move(_upscaleGroupRef, ElementPlacement.PLACEINSIDE);
+                                    await sortUpscaleGroupChildrenByTileNumber(_upscaleGroupRef);
+                                } catch (e) {
+                                    console.warn("[Upscale] move:", e);
+                                }
+                            }
+                        }, { commandName: "置入超清瓦片" });
+                    } finally {
                         try { await tempFile.delete(); } catch (e) {}
-                    }, { commandName: "置入超清瓦片" });
+                    }
                     result = { ok: true };
                     break;
                 }
@@ -2711,24 +3257,15 @@ export function setupBridge(webviewEl) {
             }
         } catch (err) {
             error = serializeXlrhBridgeError(err);
+        } finally {
+            inFlight.delete(id);
         }
 
         sendToWebview(createXlrhBridgeReply({ id, result, error }));
     };
 
-    if (!_xiaoliangRhBridgeStoredHandleMessage) {
-        _xiaoliangRhBridgeStoredHandleMessage = handleMessage;
-        window.addEventListener("message", handleMessage);
-    }
-    if (webviewEl) {
-        if (_xiaoliangRhBridgeWebviewListenerTarget && _xiaoliangRhBridgeWebviewListenerTarget !== webviewEl) {
-            try {
-                _xiaoliangRhBridgeWebviewListenerTarget.removeEventListener("message", _xiaoliangRhBridgeStoredHandleMessage);
-            } catch (e) {
-                /* ignore */
-            }
-        }
-        webviewEl.addEventListener("message", _xiaoliangRhBridgeStoredHandleMessage);
-        _xiaoliangRhBridgeWebviewListenerTarget = webviewEl;
-    }
+    _xiaoliangRhBridgeStoredHandleMessage = handleMessage;
+    window.addEventListener("message", handleMessage);
+    webviewEl.addEventListener("message", handleMessage);
+    _xiaoliangRhBridgeWebviewListenerTarget = webviewEl;
 }

@@ -1,7 +1,8 @@
-import { invoke, isInWebView } from "../bridge/uxpBridge.js";
+import { fetchDirectFromWebView, invoke, isInWebView } from "../bridge/uxpBridge.js";
 import { hostFetch } from "../bridge/hostNetwork.js";
 import { PLUGIN_HTTP_USER_AGENT_RH } from "../pluginMeta.js";
 import { normalizeTaskEnvelope } from "./envelope.js";
+import { isRhHostNetworkFailure, rhBrowserSafeHeaders } from "./rhNetworkRecovery.js";
 
 const RH_HTTP_COMMAND = "runninghub.http";
 const JSON_TYPE = "application/json";
@@ -62,16 +63,42 @@ function hostCommand(op, payload) {
 }
 
 async function directFetch(method, url, apiKey, body, opts = {}, headers = baseHeaders(apiKey)) {
-    const init = { method, headers, timeoutMs: opts.timeoutMs };
+    const init = { method, headers, timeoutMs: opts.timeoutMs, signal: opts.signal };
     if (method !== "GET") init.body = bodyText(body);
     return hostFetch(url, init);
+}
+
+async function webViewFetch(method, url, apiKey, body, opts = {}, headers = baseHeaders(apiKey)) {
+    const init = { method, headers: rhBrowserSafeHeaders(headers), timeoutMs: opts.timeoutMs, signal: opts.signal };
+    if (method !== "GET") init.body = bodyText(body);
+    return fetchDirectFromWebView(url, init);
+}
+
+async function hostRequestWithWebViewRecovery(hostRequest, webViewRequest) {
+    try {
+        return await hostRequest();
+    } catch (error) {
+        if (!isRhHostNetworkFailure(error)) throw error;
+        return webViewRequest();
+    }
+}
+
+async function strictJsonFromResponse(response) {
+    const rawText = response?.body || "";
+    if (!response?.ok) throw httpStatusError(response, rawText);
+    const json = safeJsonParse(rawText);
+    if (json == null) throw invalidJsonError(response?.status, rawText);
+    return json;
 }
 
 async function requestLoose(method, op, url, body, apiKey, opts = {}) {
     if (isInWebView()) {
         const payload = { url, apiKey, timeoutMs: opts.timeoutMs };
         if (method !== "GET") payload.body = body;
-        return hostCommand(op, payload);
+        return hostRequestWithWebViewRecovery(
+            () => hostCommand(op, payload),
+            async () => resultEnvelope(await webViewFetch(method, url, apiKey, body, opts))
+        );
     }
     const response = await directFetch(method, url, apiKey, body, opts);
     return resultEnvelope(response);
@@ -79,14 +106,13 @@ async function requestLoose(method, op, url, body, apiKey, opts = {}) {
 
 async function requestStrict(op, url, body, apiKey, opts = {}, headers = baseHeaders(apiKey)) {
     if (isInWebView()) {
-        return hostCommand(op, { url, body, apiKey, timeoutMs: opts.timeoutMs });
+        return hostRequestWithWebViewRecovery(
+            () => hostCommand(op, { url, body, apiKey, timeoutMs: opts.timeoutMs }),
+            async () => strictJsonFromResponse(await webViewFetch("POST", url, apiKey, body, opts, headers))
+        );
     }
     const response = await directFetch("POST", url, apiKey, body, opts, headers);
-    const rawText = response?.body || "";
-    if (!response?.ok) throw httpStatusError(response, rawText);
-    const json = safeJsonParse(rawText);
-    if (json == null) throw invalidJsonError(response?.status, rawText);
-    return json;
+    return strictJsonFromResponse(response);
 }
 
 export function rhAuthHeaders(apiKey) {

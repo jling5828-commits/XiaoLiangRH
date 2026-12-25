@@ -3,10 +3,13 @@
   "main": "index.html",
   "id": "XiaoLiangRH",
   "name": "小梁RH",
-  "version": "2.3.0",
+  "version": "2.4.8",
   "host": {
     "minVersion": "25.0.0",
-    "app": "PS"
+    "app": "PS",
+    "data": {
+      "loadEvent": "startup"
+    }
   },
   "entrypoints": [
     {

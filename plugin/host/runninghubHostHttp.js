@@ -63,7 +63,7 @@ export function makeRhHostNetworkError(url, error, opts = {}) {
     const raw = originalErrorMessage(error);
     const host = hostLabelFromUrl(url);
     const timedOut = opts.timedOut === true;
-    const cancelled = !timedOut && error?.name === "AbortError";
+    const cancelled = !timedOut && (error?.name === "AbortError" || opts.signal?.aborted === true);
     const stage = opts.stage ? `${opts.stage} ` : "";
     const message = cancelled
         ? `RunningHub ${stage}请求已取消`
@@ -113,16 +113,17 @@ function makeFetchInit(method, body, apiKey, headers = makeRhHeaders(apiKey)) {
 async function fetchWithHostTimeout(url, init, opts = {}) {
     const scope = createAbortScope(opts.signal, opts.timeoutMs);
     try {
-        return await fetch(url, { ...init, signal: scope.signal });
+        const response = await fetch(url, { ...init, signal: scope.signal });
+        const rawText = await response.text();
+        return { response, rawText };
     } catch (error) {
-        throw makeRhHostNetworkError(url, error, { timedOut: scope.timedOut(), stage: opts.stage });
+        throw makeRhHostNetworkError(url, error, { timedOut: scope.timedOut(), signal: opts.signal, stage: opts.stage });
     } finally {
         scope.dispose();
     }
 }
 
-async function responseAsLooseJson(response) {
-    const rawText = await response.text().catch(() => "");
+function responseAsLooseJson(response, rawText) {
     return {
         ok: response.ok,
         status: response.status,
@@ -133,16 +134,21 @@ async function responseAsLooseJson(response) {
 }
 
 async function requestLooseJson(method, url, body, apiKey, opts = {}) {
-    const response = await fetchWithHostTimeout(url, makeFetchInit(method, body, apiKey), { ...opts, stage: opts.stage || "接口" });
-    return responseAsLooseJson(response);
+    const { response, rawText } = await fetchWithHostTimeout(url, makeFetchInit(method, body, apiKey), { ...opts, stage: opts.stage || "接口" });
+    return responseAsLooseJson(response, rawText);
 }
 
 async function requestStrictJson(url, body, apiKey, opts = {}, headers = makeRhHeaders(apiKey)) {
-    const response = await fetchWithHostTimeout(url, makeFetchInit("POST", body, apiKey, headers), { ...opts, stage: opts.stage || "接口" });
-    const rawText = await response.text().catch(() => "");
+    const { response, rawText } = await fetchWithHostTimeout(url, makeFetchInit("POST", body, apiKey, headers), { ...opts, stage: opts.stage || "接口" });
 
     if (!response.ok) {
-        throw decorateHttpError(`HTTP ${response.status} ${response.statusText || ""}`.trim(), response.status, rawText);
+        const parsed = parseJsonOrNull(rawText);
+        const parsedMsg = parsed && typeof parsed === "object"
+            ? String(parsed.msg || parsed.message || parsed.errorMessage || "").trim()
+            : "";
+        const err = decorateHttpError(parsedMsg || `HTTP ${response.status} ${response.statusText || ""}`.trim(), response.status, rawText);
+        if (parsed && typeof parsed === "object" && parsed.code != null) err.code = parsed.code;
+        throw err;
     }
 
     const json = parseJsonOrNull(rawText);

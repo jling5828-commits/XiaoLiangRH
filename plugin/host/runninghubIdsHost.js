@@ -37,9 +37,14 @@ function idFromSearch(url) {
 }
 
 function idFromPath(url) {
-    const parts = url.pathname.split("/").map(cleanText).filter(Boolean);
-    for (let index = 0; index < parts.length - 1; index++) {
-        if (PATH_MARKERS.has(parts[index].toLowerCase())) return parts[index + 1];
+    const pathParts = url.pathname.split("/").map(cleanText).filter(Boolean);
+    const hashPath = url.hash && url.hash.includes("/") ? url.hash.slice(1).split("?")[0] : "";
+    const hashParts = !pathParts.length && hashPath ? hashPath.split("/").map(cleanText).filter(Boolean) : [];
+    const parts = pathParts.length ? pathParts : hashParts;
+    for (let index = parts.length - 2; index >= 0; index--) {
+        if (PATH_MARKERS.has(parts[index].toLowerCase()) && !PATH_MARKERS.has(parts[index + 1].toLowerCase())) {
+            return parts[index + 1];
+        }
     }
     return parts.length ? parts[parts.length - 1] : "";
 }
@@ -53,7 +58,8 @@ export function normalizeRhAppIdHost(rawValue) {
     if (urlText) {
         try {
             const url = new URL(urlText);
-            return idFromSearch(url) || idFromPath(url) || value;
+            const extracted = idFromSearch(url) || idFromPath(url);
+            if (extracted) return extracted;
         } catch {
             /* fall through to numeric extraction */
         }

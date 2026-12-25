@@ -71,8 +71,13 @@ function runningHubHasUserFolder() {
 }
 
 function resetImplicitRunningHubFolder() {
-    removeOverrideSilently(RESULT_WORKBENCH_RUNNINGHUB);
-    RESULT_FOLDER_STORE.remove(TOKEN_KEYS.rhCustomEnabled);
+    const rhOverrideKey = overrideKeyFor(RESULT_WORKBENCH_RUNNINGHUB);
+    if (RESULT_FOLDER_STORE.get(rhOverrideKey) !== null) {
+        RESULT_FOLDER_STORE.remove(rhOverrideKey);
+    }
+    if (RESULT_FOLDER_STORE.get(TOKEN_KEYS.rhCustomEnabled) !== null) {
+        RESULT_FOLDER_STORE.remove(TOKEN_KEYS.rhCustomEnabled);
+    }
 }
 
 function normalizeOverrideToken(workbenchId) {
@@ -160,6 +165,9 @@ export function clearAllResultFolderOverrides() {
         RESULT_FOLDER_STORE.keys()
             .filter((key) => key.startsWith(TOKEN_KEYS.overridePrefix))
             .forEach((key) => RESULT_FOLDER_STORE.remove(key));
+        if (RESULT_FOLDER_STORE.get(TOKEN_KEYS.rhCustomEnabled) !== null) {
+            RESULT_FOLDER_STORE.remove(TOKEN_KEYS.rhCustomEnabled);
+        }
         dispatchFolderTokenChange();
     } catch (_) {
         // Ignore storage failures; this utility is best effort.

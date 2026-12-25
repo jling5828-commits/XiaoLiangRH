@@ -93,8 +93,9 @@ async function writeFileInFolder(folderToken, fileName, content, overwrite) {
     return { ok: true };
 }
 
-async function openBinaryFile(types) {
-    const file = await fs.getFileForOpening({ types: types || ["jpg", "jpeg", "png", "webp", "gif"] });
+async function openBinaryFile(types, allowAll = false) {
+    const options = allowAll ? {} : { types: types || ["jpg", "jpeg", "png", "webp", "gif"] };
+    const file = await fs.getFileForOpening(options);
     if (!file) return null;
     const bytes = new Uint8Array(await file.read({ format: formats.binary }));
     return { name: file.name, base64: bytesToBase64(bytes) };
@@ -178,7 +179,7 @@ const STORAGE_HANDLERS = Object.freeze({
     "storage.getTemporaryFolder": () => getSessionFolderToken(() => fs.getTemporaryFolder()),
     "runtime.writeLog": (args) => writeRuntimeLogsInHost(args[0]),
     "storage.getPluginFolder": () => getSessionFolderToken(() => fs.getPluginFolder()),
-    "storage.getFileForOpening": (args) => openBinaryFile(args[0]),
+    "storage.getFileForOpening": (args) => openBinaryFile(args[0], args[1] === true),
     "storage.getEntryForPersistentToken": (args) => readPersistentEntry(args[0]),
     "storage.createPersistentToken": async (args) => fs.createPersistentToken(await fs.getEntryForPersistentToken(args[0])),
     "storage.folderGetEntries": async (args) => mapFolderEntriesWithMtime(await (await resolveFolder(args[0])).getEntries()),

@@ -27,11 +27,30 @@ async function expectDuckDecode(filePath, label) {
     console.log(`${label}: ok ${decoded.width}x${decoded.height}, payload ${decoded.bytes.length} bytes, k=${decoded.bitDepth}`);
 }
 
-await expectDuckDecode(path.join(workspaceRoot, "SS_tools-main", "test.png"), "SS_tools-main/test.png");
+// Samples are workspace-local or opt-in through env vars. Never hardcode a
+// user's Desktop path here: the repo now lives on another drive.
+const smallSampleCandidates = [
+    process.env.DUCK_SMALL_SAMPLE,
+    path.join(repoRoot, "samples", "duck-small.png"),
+    path.join(workspaceRoot, "SS_tools-main", "test.png"),
+].filter(Boolean);
+const largeSample = process.env.DUCK_LARGE_SAMPLE || path.join(repoRoot, "samples", "duck-large.png");
 
-const largeSample = process.env.DUCK_LARGE_SAMPLE || "C:\\Users\\Liang\\Desktop\\F2K放大自_小梁RH_20260611161509_1.png";
+let tested = 0;
+for (const candidate of smallSampleCandidates) {
+    if (!(await exists(candidate))) continue;
+    await expectDuckDecode(candidate, path.basename(candidate));
+    tested += 1;
+    break;
+}
 if (await exists(largeSample)) {
     await expectDuckDecode(largeSample, path.basename(largeSample));
+    tested += 1;
 } else {
     console.log(`large sample skipped: ${largeSample}`);
 }
+if (!tested) {
+    console.error("duck decoder runtest: no sample images found; set DUCK_SMALL_SAMPLE / DUCK_LARGE_SAMPLE or add samples/duck-small.png");
+    process.exit(1);
+}
+console.log(`duck decoder runtest: ${tested} sample(s) ok`);

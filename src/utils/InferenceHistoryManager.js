@@ -60,9 +60,14 @@ function addItem(type, item) {
 }
 
 function fitInsideBox(width, height, maxSize) {
-    if (width <= maxSize && height <= maxSize) return { width, height };
+    if (width <= maxSize && height <= maxSize) {
+        return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
+    }
     const scale = maxSize / Math.max(width, height);
-    return { width: Math.round(width * scale), height: Math.round(height * scale) };
+    return {
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale)),
+    };
 }
 
 function drawThumb(dataUrl, maxSize) {
@@ -150,13 +155,14 @@ export async function addChat(data = {}) {
 }
 
 export async function updateChat(id, data = {}) {
+    const messages = await messageSnapshot(data.messages);
     const items = readItems("chat");
     const index = items.findIndex((item) => item.id === id);
     if (index < 0) return false;
 
     items[index] = {
         ...items[index],
-        messages: await messageSnapshot(data.messages),
+        messages,
         parsedResult: data.parsedResult || null,
     };
     writeItems("chat", items);

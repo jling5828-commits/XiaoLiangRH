@@ -9,7 +9,7 @@
 }
 
 .forge-work {
-    min-height: 100vh;
+    min-height: 0;
 }
 
 .forge-toolbar .xlrh-param-select-box {
@@ -18,7 +18,7 @@
 }
 
 .forge-param-fields {
-    gap: 10px;
+    gap: 6px;
 }
 
 .forge-text-input {

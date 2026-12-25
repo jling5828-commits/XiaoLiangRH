@@ -8,6 +8,7 @@ import {
     rhQueryTaskResultV2,
     rhQueryTaskStatusString,
     rhSubmitAiAppRun,
+    rhSubmitWorkflowRun,
 } from "./taskApi.js";
 import { formatRhError } from "./rhErrorCodes.js";
 import { runXlrhAiAppJob, validateXlrhUploadSpecs } from "./xlrhRunEngine.js";
@@ -63,6 +64,7 @@ function hostPayloadFromOptions(opts, uploads) {
     return {
         apiKey: opts.apiKey,
         webappId: opts.webappId,
+        resourceType: opts.resourceType,
         nodeInfoList: opts.nodeInfoList,
         uploads,
         instanceType: opts.instanceType,
@@ -71,23 +73,39 @@ function hostPayloadFromOptions(opts, uploads) {
         pollInitialMs: opts.pollInitialMs,
         pollMaxMs: opts.pollMaxMs,
         requestTimeoutMs: opts.requestTimeoutMs,
+        globalTimeoutMs: opts.globalTimeoutMs,
+        timeoutMs: opts.timeoutMs,
     };
 }
 
 async function runInHostBridge(opts, uploads) {
+    const signal = opts.signal;
     const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
     const { requestId, promise } = runRunningHubAiAppInHost(
         hostPayloadFromOptions(opts, uploads),
-        onProgress ? (event) => onProgress(event.phase, event.detail, event.extra) : undefined
+        onProgress ? (event) => {
+            if (!signal?.aborted) onProgress(event.phase, event.detail, event.extra);
+        } : undefined
     );
-    if (opts.signal) {
-        const cancelHostRequest = () => {
+    if (!signal) return promise;
+    let cancelHostRequest;
+    const cancelled = new Promise((resolve) => {
+        cancelHostRequest = () => {
+            resolve({ success: false, cancelled: true, message: "已取消" });
             cancelRunningHubAiAppRequest(requestId).catch(() => {});
         };
-        if (opts.signal.aborted) cancelHostRequest();
-        else opts.signal.addEventListener("abort", cancelHostRequest, { once: true });
+        if (signal.aborted) cancelHostRequest();
+        else signal.addEventListener("abort", cancelHostRequest, { once: true });
+    });
+    try {
+        return await Promise.race([cancelled, promise]);
+    } finally {
+        signal.removeEventListener("abort", cancelHostRequest);
     }
-    return promise;
+}
+
+function requestOptions(ctx) {
+    return { timeoutMs: ctx.requestTimeoutMs, signal: ctx.signal };
 }
 
 const webViewServices = Object.freeze({
@@ -101,19 +119,22 @@ const webViewServices = Object.freeze({
         upload.mimeType || "image/png",
         {
             webappId: ctx.webappId,
-            timeoutMs: ctx.requestTimeoutMs,
+            ...requestOptions(ctx),
             ...(upload.uploadSessionId ? { uploadSessionId: upload.uploadSessionId } : {}),
         }
     ),
-    submitRun: (ctx, payload) => rhSubmitAiAppRun(ctx.baseUrl, ctx.apiKey, payload, { timeoutMs: ctx.requestTimeoutMs }),
-    cancelTask: (ctx, taskId) => rhCancelTask(ctx.baseUrl, ctx.apiKey, taskId, { timeoutMs: ctx.requestTimeoutMs }),
-    queryStatus: (ctx, taskId) => rhQueryTaskStatusString(ctx.baseUrl, ctx.apiKey, taskId, { timeoutMs: ctx.requestTimeoutMs }),
-    queryResultV2: (ctx, taskId) => rhQueryTaskResultV2(ctx.baseUrl, ctx.apiKey, taskId, { timeoutMs: ctx.requestTimeoutMs }),
-    queryLegacyOutputs: (ctx, taskId) => rhQueryTaskOutputsLegacy(ctx.baseUrl, ctx.apiKey, taskId, { timeoutMs: ctx.requestTimeoutMs }),
-    queryWorkflowNodeMap: (ctx) => rhGetWorkflowNodeMap(ctx.baseUrl, ctx.apiKey, ctx.webappId, { timeoutMs: ctx.requestTimeoutMs }),
+    submitRun: (ctx, payload) => ctx.resourceType === "workflow"
+        ? rhSubmitWorkflowRun(ctx.baseUrl, ctx.apiKey, payload, requestOptions(ctx))
+        : rhSubmitAiAppRun(ctx.baseUrl, ctx.apiKey, payload, requestOptions(ctx)),
+    cancelTask: (ctx, taskId) => rhCancelTask(ctx.baseUrl, ctx.apiKey, taskId, requestOptions(ctx)),
+    queryStatus: (ctx, taskId) => rhQueryTaskStatusString(ctx.baseUrl, ctx.apiKey, taskId, requestOptions(ctx)),
+    queryResultV2: (ctx, taskId) => rhQueryTaskResultV2(ctx.baseUrl, ctx.apiKey, taskId, requestOptions(ctx)),
+    queryLegacyOutputs: (ctx, taskId) => rhQueryTaskOutputsLegacy(ctx.baseUrl, ctx.apiKey, taskId, requestOptions(ctx)),
+    queryWorkflowNodeMap: (ctx) => rhGetWorkflowNodeMap(ctx.baseUrl, ctx.apiKey, ctx.webappId, requestOptions(ctx)),
 });
 
 export async function runAiAppAndWait(opts) {
+    if (opts?.signal?.aborted) return { success: false, cancelled: true, message: "已取消" };
     const uploadCheck = validateXlrhUploadSpecs(Array.isArray(opts?.uploads) ? opts.uploads : []);
     if (!uploadCheck.ok) {
         const result = { success: false, stage: "upload_validate", message: `上传参数无效: ${uploadCheck.message}` };

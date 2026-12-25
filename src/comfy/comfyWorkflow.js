@@ -73,13 +73,21 @@ function canvasNodeActive(node) {
 }
 
 function hasCanvasWidgets(node) {
-    return (Array.isArray(node?.widgets_values) && node.widgets_values.length > 0) || (Array.isArray(node?.widgets) && node.widgets.length > 0);
+    return (Array.isArray(node?.widgets_values) && node.widgets_values.length > 0)
+        || Boolean(objectOrNull(node?.widgets_values) && Object.keys(node.widgets_values).length > 0)
+        || (Array.isArray(node?.widgets) && node.widgets.length > 0);
+}
+
+function canvasPropertyBySuffix(node, suffix) {
+    const properties = objectOrNull(node?.properties) || {};
+    const entry = Object.entries(properties).find(([key]) => cleanText(key).toLowerCase().endsWith(suffix));
+    return entry?.[1];
 }
 
 function nodeTitleCandidates(node) {
     return [
         node?._meta?.title,
-        node?.properties?.sdppp_widgetable_title,
+        canvasPropertyBySuffix(node, "_widgetable_title"),
         node?.title,
         node?.properties?.["Node name for S&R"],
         node?.class_type,
@@ -135,8 +143,8 @@ function nodeType(node) {
     return cleanText(node?.type || node?.class_type);
 }
 
-function sdpppTitle(node) {
-    return cleanText(node?.properties?.sdppp_widgetable_title || node?.title || node?._meta?.title || nodeType(node));
+function frontendNodeTitle(node) {
+    return cleanText(canvasPropertyBySuffix(node, "_widgetable_title") || node?.title || node?._meta?.title || nodeType(node));
 }
 
 function isRgthreeGroupSelector(node) {
@@ -222,7 +230,7 @@ function rgthreeControlRows(parsed, fieldValues = {}) {
         if (groups.length === 0) continue;
         const nodeId = String(node.id);
         const marker = markerInfo(node);
-        const title = sdpppTitle(node);
+        const title = frontendNodeTitle(node);
         const restriction = cleanText(objectOrNull(node?.properties)?.toggleRestriction);
         if (isRgthreeGroupSelector(node)) {
             if (groups.length < 2) continue;
@@ -325,7 +333,7 @@ function applyGroupSelectorValues(parsed, fieldValues = {}) {
             const inactiveMode = rgthreeInactiveMode(selector);
             if (row.comfyControl === "RGTHREE_GROUP_TOGGLE") {
                 const active = row.fieldValue === true || row.fieldValue === "true";
-                const target = groups.find((group) => String(group.id) === String(row.groupId) || cleanText(group.title) === row.groupTitle);
+                const target = groups.find((group) => (group.id != null && row.groupId != null && String(group.id) === String(row.groupId)) || cleanText(group.title) === row.groupTitle);
                 if (!target) continue;
                 if (active && isSingleGroupRestriction(row.toggleRestriction)) {
                     for (const group of groups) {
@@ -440,10 +448,17 @@ function resolveGetSetNodes(parsed) {
     return result;
 }
 
+function canvasSubgraphList(parsed) {
+    const graph = canvasGraph(parsed);
+    if (Array.isArray(graph?.definitions?.subgraphs)) return graph.definitions.subgraphs;
+    if (Array.isArray(parsed?.definitions?.subgraphs)) return parsed.definitions.subgraphs;
+    return [];
+}
+
 function expandCanvasSubgraphs(parsed) {
     const result = deepClone(parsed);
     const graph = canvasGraph(result);
-    const subgraphs = Array.isArray(result?.definitions?.subgraphs) ? result.definitions.subgraphs : [];
+    const subgraphs = canvasSubgraphList(result);
     if (!Array.isArray(graph.nodes) || !Array.isArray(graph.links) || subgraphs.length === 0) return result;
     const byType = new Map(subgraphs.map((item) => [cleanText(item.id), item]));
     const nodes = canvasNodesById(result);
@@ -516,10 +531,25 @@ function expandCanvasSubgraphs(parsed) {
 }
 
 function firstWidgetValue(node) {
-    return Array.isArray(node?.widgets_values) ? node.widgets_values[0] : undefined;
+    if (Array.isArray(node?.widgets_values)) return node.widgets_values[0];
+    const obj = objectOrNull(node?.widgets_values);
+    if (obj) {
+        const entries = Object.entries(obj);
+        const nonControl = entries.find(([key, val]) => !/^control_after_generate$/i.test(cleanText(key)) && !isControlAfterGenerateValue(val));
+        if (nonControl) return nonControl[1];
+        const nonControlKey = entries.find(([key]) => !/^control_after_generate$/i.test(cleanText(key)));
+        if (nonControlKey) return nonControlKey[1];
+        return entries.length ? entries[0][1] : undefined;
+    }
+    if (Array.isArray(node?.widgets) && node.widgets.length > 0) {
+        return node.widgets[0]?.value;
+    }
+    return undefined;
 }
 
 function finiteNumber(value) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") return undefined;
+    if (typeof value === "string" && !value.trim()) return undefined;
     const number = Number(value);
     return Number.isFinite(number) ? number : undefined;
 }
@@ -532,10 +562,13 @@ function numericRangeFromConfig(config) {
 
 function numericRangeFromCanvasNode(node, widgetIndex = 0) {
     const widget = Array.isArray(node?.widgets) ? node.widgets[widgetIndex] : null;
-    const props = objectOrNull(node?.properties) || {};
     return {
         ...numericRangeFromConfig(widget?.options),
-        ...numericRangeFromConfig({ min: props.sdppp_min, max: props.sdppp_max, step: props.sdppp_step }),
+        ...numericRangeFromConfig({
+            min: canvasPropertyBySuffix(node, "_min"),
+            max: canvasPropertyBySuffix(node, "_max"),
+            step: canvasPropertyBySuffix(node, "_step"),
+        }),
     };
 }
 
@@ -576,7 +609,7 @@ function mergeCanvasNodeMeta(prompt, parsed, objectInfo) {
         const title = markerInfo(canvasNode)?.title || markerInfo(node)?.title || canvasTitleForPrompt(canvasNode);
         if (title) node._meta = { ...(objectOrNull(node._meta) || {}), title };
         const inputs = objectOrNull(node.inputs) || {};
-        const names = canvasWidgetNames(canvasNode, {});
+        const names = canvasWidgetNames(canvasNode, objectInfo);
         names.forEach((inputName, index) => {
             if (!Object.prototype.hasOwnProperty.call(inputs, inputName)) return;
             const range = numericRangeFromCanvasNode(canvasNode, index);
@@ -610,7 +643,6 @@ function objectInfoInputSpec(objectInfo, classType, inputName) {
 function knownWidgetNames(classType) {
     if (/^LoadImage$/i.test(classType)) return ["image"];
     if (/^LoadImageMask$/i.test(classType)) return ["image", "channel"];
-    if (/(load|upload|input|source).*image|image.*(load|upload|input|source)|photoshop.*(image|layer)|(image|layer).*photoshop/i.test(classType)) return ["image"];
     if (/^KSampler$/i.test(classType)) return ["seed", "steps", "cfg", "sampler_name", "scheduler", "denoise"];
     if (/^EmptyLatentImage$/i.test(classType)) return ["width", "height", "batch_size"];
     if (/^CLIPTextEncode$/i.test(classType)) return ["text"];
@@ -625,26 +657,40 @@ function knownWidgetNames(classType) {
     return [];
 }
 
+const COMFY_WIDGET_SPEC_TYPES = new Set(["INT", "INTEGER", "FLOAT", "NUMBER", "STRING", "BOOLEAN", "BOOL", "COMBO", "LIST"]);
+
+function isObjectInfoWidgetSpec(spec) {
+    if (!spec) return false;
+    const config = comfySpecConfig(spec);
+    if (config.forceInput === true) return false;
+    return COMFY_WIDGET_SPEC_TYPES.has(comfySpecType(spec));
+}
+
 function objectInfoInputNames(objectInfo, classType) {
     const info = objectOrNull(objectInfo?.[classType]);
     const inputs = objectOrNull(info?.input) || {};
-    return [objectOrNull(inputs.required), objectOrNull(inputs.optional)]
-        .filter(Boolean)
-        .flatMap((group) => Object.keys(group));
+    const ordered = [];
+    for (const group of [objectOrNull(inputs.required), objectOrNull(inputs.optional)]) {
+        if (!group) continue;
+        for (const [name, spec] of Object.entries(group)) {
+            if (isObjectInfoWidgetSpec(spec) && !ordered.includes(name)) ordered.push(name);
+        }
+    }
+    return ordered;
 }
 
 function canvasWidgetNames(node, objectInfo) {
     const classType = cleanText(node?.type || node?.class_type);
+    const names = [];
+    for (const name of objectInfoInputNames(objectInfo, classType)) {
+        if (!names.includes(name)) names.push(name);
+    }
+    if (names.length) return names;
     const known = knownWidgetNames(classType);
     if (known.length) return known;
-    const names = [];
     for (const input of Array.isArray(node?.inputs) ? node.inputs : []) {
         const name = cleanText(input?.widget?.name || input?.name);
         if (name && input?.widget && !names.includes(name)) names.push(name);
-    }
-    if (names.length) return names;
-    for (const name of objectInfoInputNames(objectInfo, classType)) {
-        if (!names.includes(name)) names.push(name);
     }
     if (!names.length && hasCanvasWidgets(node) && looksImageSourceNode(node)) names.push("image");
     return names;
@@ -662,7 +708,7 @@ function hasGenerateControl(objectInfo, classType, name) {
 function cleanedWidgetValues(node, names = [], objectInfo = null) {
     const values = Array.isArray(node?.widgets_values) ? [...node.widgets_values] : [];
     const classType = cleanText(node?.type || node?.class_type);
-    for (let index = names.length - 1; index >= 0; index -= 1) {
+    for (let index = 0; index < names.length; index += 1) {
         if (hasGenerateControl(objectInfo, classType, names[index]) && isControlAfterGenerateValue(values[index + 1])) {
             values.splice(index + 1, 1);
         }
@@ -673,8 +719,8 @@ function cleanedWidgetValues(node, names = [], objectInfo = null) {
 function normalizeComfyInputValue(value, spec) {
     const type = comfySpecType(spec);
     if (type !== "INT" && type !== "INTEGER" && type !== "FLOAT" && type !== "NUMBER") return value;
-    const number = Number(value);
-    if (!Number.isFinite(number)) return value;
+    const number = finiteNumber(value);
+    if (number === undefined) return value;
     const config = comfySpecConfig(spec);
     const min = finiteNumber(config.min);
     const max = finiteNumber(config.max);
@@ -696,11 +742,23 @@ function normalizePromptInputs(prompt, objectInfo) {
 }
 
 function widgetInputsFromCanvas(node, objectInfo) {
+    const classType = node?.type || node?.class_type;
+    const objValues = objectOrNull(node?.widgets_values);
+    if (objValues) {
+        const inputs = {};
+        const knownNames = new Set(canvasWidgetNames(node, objectInfo));
+        for (const [name, value] of Object.entries(objValues)) {
+            if (value === undefined) continue;
+            if (knownNames.size > 0 && !knownNames.has(name)) continue;
+            inputs[name] = normalizeComfyInputValue(value, objectInfoInputSpec(objectInfo, classType, name));
+        }
+        return inputs;
+    }
     const names = canvasWidgetNames(node, objectInfo);
     const values = cleanedWidgetValues(node, names, objectInfo);
     const inputs = {};
     names.forEach((name, index) => {
-        if (values[index] !== undefined) inputs[name] = normalizeComfyInputValue(values[index], objectInfoInputSpec(objectInfo, node?.type || node?.class_type, name));
+        if (values[index] !== undefined) inputs[name] = normalizeComfyInputValue(values[index], objectInfoInputSpec(objectInfo, classType, name));
     });
     return inputs;
 }
@@ -733,6 +791,13 @@ function bypassInputLink(node, sourceSlot, links) {
 
 function isCanvasRerouteNode(node) {
     return /^Reroute\b/i.test(cleanText(node?.type || node?.class_type));
+}
+
+function isIgnoredCanvasUiNodeType(value) {
+    const text = cleanText(value);
+    return /^(MarkdownNote|Note|SetNode|GetNode|PrimitiveNode)$/i.test(text)
+        || (/rgthree/i.test(text) && /^(Label|Note)\s*\(rgthree\)$/i.test(text))
+        || (/rgthree/i.test(text) && /groups (bypasser|muter)/i.test(text));
 }
 
 function resolveCanvasSource(sourceId, sourceSlot, canvasMap, links, seen = new Set()) {
@@ -772,6 +837,7 @@ function buildPromptFromCanvas(parsed, objectInfo) {
     for (const [nodeId, canvasNode] of canvasMap.entries()) {
         const classType = cleanText(canvasNode?.type || canvasNode?.class_type);
         if (!canvasNodeActive(canvasNode) || !classType) continue;
+        if (isIgnoredCanvasUiNodeType(classType)) continue;
         if (isCanvasRerouteNode(canvasNode)) continue;
         if (isPureWidgetSourceNode(canvasNode, canvasMap, links)) continue;
         const promptNode = { class_type: classType, inputs: {}, _meta: { title: canvasTitleForPrompt(canvasNode) || classType } };
@@ -779,11 +845,13 @@ function buildPromptFromCanvas(parsed, objectInfo) {
             const inputName = cleanText(input?.name || input?.widget?.name);
             if (!inputName || input.link == null) continue;
             const link = links.get(String(input.link));
+            if (!link) continue;
             const resolved = resolveCanvasSource(link?.origin_id ?? link?.originId, Number(link?.origin_slot ?? link?.originSlot ?? 0) || 0, canvasMap, links);
             const sourceId = resolved.sourceId;
             const sourceSlot = resolved.sourceSlot;
             const sourceNode = canvasMap.get(String(sourceId));
-            const literal = input.widget && isPureWidgetSourceNode(sourceNode, canvasMap, links) ? sourceWidgetValue(sourceNode) : undefined;
+            const isPrimitiveSource = /^PrimitiveNode$/i.test(cleanText(sourceNode?.type || sourceNode?.class_type));
+            const literal = (isPrimitiveSource || (input.widget && isPureWidgetSourceNode(sourceNode, canvasMap, links))) ? sourceWidgetValue(sourceNode) : undefined;
             const value = literal !== undefined ? literal : [String(sourceId), sourceSlot];
             promptNode.inputs[inputName] = Array.isArray(value) ? value : normalizeComfyInputValue(value, objectInfoInputSpec(objectInfo, classType, inputName));
         }
@@ -815,8 +883,25 @@ function findApiPrompt(parsed) {
                 : null;
 }
 
+function hasExtendedCanvasFeatures(parsed) {
+    const graph = canvasGraph(parsed);
+    if (canvasSubgraphList(parsed).length > 0) return true;
+    if (Array.isArray(graph?.extra?.ue_links) && graph.extra.ue_links.length > 0) return true;
+    return canvasNodeList(parsed).some((node) => {
+        if (isRgthreeGroupControl(node)) return true;
+        const properties = objectOrNull(node?.properties) || {};
+        return Object.keys(properties).some((key) => /_(widgetable_title|min|max|step)$/i.test(cleanText(key)));
+    });
+}
+
+function isInactiveCanvasNode(node) {
+    const mode = Number(node?.mode);
+    return mode === 2 || mode === 4;
+}
+
 function addComfyClassType(set, value) {
     const text = cleanText(value);
+    if (isIgnoredCanvasUiNodeType(text)) return;
     if (text && !/^Reroute\b/i.test(text)) set.add(text);
 }
 
@@ -833,16 +918,46 @@ function collectComfyClassTypes(value, set, depth = 0) {
     }
     const nodes = obj.nodes;
     const nodeList = Array.isArray(nodes) ? nodes : objectOrNull(nodes) ? Object.values(nodes) : [];
-    nodeList.forEach((node) => addComfyClassType(set, objectOrNull(node)?.class_type || objectOrNull(node)?.type));
+    nodeList.forEach((node) => {
+        const nodeObj = objectOrNull(node);
+        if (isInactiveCanvasNode(nodeObj)) return;
+        addComfyClassType(set, nodeObj?.class_type || nodeObj?.type);
+    });
     for (const child of Object.values(obj)) {
         if (child !== nodes) collectComfyClassTypes(child, set, depth + 1);
     }
 }
 
+function collectCanvasClassTypes(parsed, set) {
+    const subgraphs = canvasSubgraphList(parsed);
+    const subgraphTypes = new Set(subgraphs.map((subgraph) => cleanText(subgraph?.id)).filter(Boolean));
+    const nodes = canvasNodeList(parsed);
+    const hasRgthreeGroupControls = nodes.some((node) => isRgthreeGroupControl(node));
+    const groups = hasRgthreeGroupControls ? canvasGroupList(parsed).filter((g) => g && typeof g === "object") : [];
+    const includePossiblyControlledNode = (nodeObj) => {
+        if (!isInactiveCanvasNode(nodeObj)) return true;
+        if (!hasRgthreeGroupControls || !groups.length) return false;
+        return groups.some((group) => nodeInsideGroup(nodeObj, group));
+    };
+    nodes.forEach((node) => {
+        const nodeObj = objectOrNull(node);
+        if (!includePossiblyControlledNode(nodeObj)) return;
+        const classType = cleanText(nodeObj?.class_type || nodeObj?.type);
+        if (!subgraphTypes.has(classType)) addComfyClassType(set, classType);
+    });
+    subgraphs.forEach((subgraph) => (Array.isArray(subgraph?.nodes) ? subgraph.nodes : []).forEach((node) => {
+        const nodeObj = objectOrNull(node);
+        if (Number(nodeObj?.mode) === 2) return;
+        addComfyClassType(set, nodeObj?.class_type || nodeObj?.type);
+    }));
+}
+
 export function extractComfyWorkflowClassTypes(raw) {
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     const classTypes = new Set();
-    collectComfyClassTypes(parsed, classTypes);
+    const hasCanvasNodes = canvasNodeList(parsed).length > 0;
+    if (hasCanvasNodes && (!findApiPrompt(parsed) || hasExtendedCanvasFeatures(parsed))) collectCanvasClassTypes(parsed, classTypes);
+    else collectComfyClassTypes(parsed, classTypes);
     return Array.from(classTypes);
 }
 
@@ -853,7 +968,8 @@ function hasComfyControlValues(fieldValues = {}) {
 export function parseComfyWorkflowJson(raw, fallbackName = "未命名工作流", objectInfo = null, fieldValues = {}) {
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     const apiPrompt = findApiPrompt(parsed);
-    const useCanvasPrompt = !apiPrompt || (hasComfyControlValues(fieldValues) && canvasNodeList(parsed).length > 0);
+    const hasCanvasNodes = canvasNodeList(parsed).length > 0;
+    const useCanvasPrompt = !apiPrompt || (hasCanvasNodes && (hasExtendedCanvasFeatures(parsed) || hasComfyControlValues(fieldValues)));
     const prepared = useCanvasPrompt ? expandCanvasSubgraphs(resolveGetSetNodes(applyStoredUeLinks(applyGroupSelectorValues(parsed, fieldValues)))) : parsed;
     const prompt = normalizePromptInputs(useCanvasPrompt ? buildPromptFromCanvas(prepared, objectInfo) : apiPrompt, objectInfo);
     if (!prompt) {
@@ -902,7 +1018,9 @@ function comfySpecType(spec) {
 
 function comfySpecOptions(spec) {
     const raw = Array.isArray(spec) ? spec[0] : null;
-    return Array.isArray(raw) ? raw.map(String) : [];
+    if (Array.isArray(raw)) return raw.map(String);
+    const opts = comfySpecConfig(spec).options;
+    return Array.isArray(opts) ? opts.map(String) : [];
 }
 
 function comfySpecConfig(spec) {
@@ -911,8 +1029,11 @@ function comfySpecConfig(spec) {
 
 function comfyNumericSpec(spec) {
     const config = comfySpecConfig(spec);
-    const read = (key) => Number.isFinite(Number(config[key])) ? Number(config[key]) : undefined;
-    return { min: read("min"), max: read("max"), step: read("step") };
+    return {
+        min: finiteNumber(config.min),
+        max: finiteNumber(config.max),
+        step: finiteNumber(config.step),
+    };
 }
 
 function fieldTypeFromSpec(spec, value) {
@@ -921,7 +1042,7 @@ function fieldTypeFromSpec(spec, value) {
     if (type === "INT" || type === "INTEGER") return "INT";
     if (type === "FLOAT" || type === "NUMBER") return "FLOAT";
     if (type === "BOOLEAN" || type === "BOOL") return "BOOLEAN";
-    if (type === "LIST") return "LIST";
+    if (type === "LIST" || type === "COMBO") return "LIST";
     if (type === "STRING") return "TEXT";
     return fieldTypeFromValue(value);
 }
@@ -1072,11 +1193,33 @@ export function analyzeComfyPrompt(prompt, objectInfo, selectorRows = []) {
 }
 
 function coerceParamValue(originalValue, nextValue, spec = null) {
+    const specType = comfySpecType(spec);
+    const isBlank = nextValue === "" || nextValue == null || (typeof nextValue === "string" && !nextValue.trim());
     let value = nextValue;
-    if (typeof originalValue === "number") {
-        const n = Number(nextValue);
-        if (!Number.isFinite(n)) value = originalValue;
-        else value = Number.isInteger(originalValue) ? Math.round(n) : n;
+    if (specType === "FLOAT" || specType === "NUMBER") {
+        if (isBlank || typeof nextValue === "boolean") {
+            value = originalValue;
+        } else {
+            const n = Number(nextValue);
+            value = Number.isFinite(n) ? n : originalValue;
+        }
+    } else if (specType === "INT" || specType === "INTEGER") {
+        if (isBlank || typeof nextValue === "boolean") {
+            value = originalValue;
+        } else {
+            const n = Number(nextValue);
+            value = Number.isFinite(n) ? Math.round(n) : originalValue;
+        }
+    } else if (specType === "BOOLEAN" || specType === "BOOL") {
+        value = nextValue === true || String(nextValue) === "true";
+    } else if (typeof originalValue === "number") {
+        if (isBlank || typeof nextValue === "boolean") {
+            value = originalValue;
+        } else {
+            const n = Number(nextValue);
+            if (!Number.isFinite(n)) value = originalValue;
+            else value = Number.isInteger(originalValue) ? Math.round(n) : n;
+        }
     } else if (typeof originalValue === "boolean") {
         value = nextValue === true || String(nextValue) === "true";
     } else {
@@ -1201,7 +1344,11 @@ function dropMissingLinks(prompt) {
 }
 
 function isSeedInputName(name) {
-    return /seed/i.test(cleanText(name));
+    const text = cleanText(name).toLowerCase();
+    if (!text) return false;
+    if (/^(use|fixed|lock|enable|disable|keep|preserve|randomize|random_mode|control)_.*seed/i.test(text)) return false;
+    return /^(?:(?:noise|rand|random|sub|base|refiner|sampler|global|init|latent)_)?seed(?:\d+|_\d+)?$/i.test(text)
+        || /^subseed$/i.test(text);
 }
 
 function randomSeedForSpec(spec) {
@@ -1219,8 +1366,12 @@ export function randomizeComfyPromptSeeds(basePrompt, objectInfo = null) {
         const inputs = objectOrNull(node?.inputs);
         if (!inputs) continue;
         for (const [name, value] of Object.entries(inputs)) {
-            if (Array.isArray(value) || !isSeedInputName(name) || !Number.isFinite(Number(value))) continue;
-            inputs[name] = randomSeedForSpec(objectInfoInputSpec(objectInfo, node.class_type, name));
+            if (Array.isArray(value) || !isSeedInputName(name)) continue;
+            if (typeof value !== "number" || !Number.isInteger(value)) continue;
+            const spec = objectInfoInputSpec(objectInfo, node.class_type, name);
+            const specType = comfySpecType(spec);
+            if (spec && specType && specType !== "INT" && specType !== "INTEGER") continue;
+            inputs[name] = randomSeedForSpec(spec);
             count += 1;
         }
     }

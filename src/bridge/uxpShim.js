@@ -46,7 +46,7 @@ function readerFrom(loadPayload) {
     };
 }
 
-function makeFolderBackedFile(folderToken, name, modifiedAt = 0) {
+function makeFolderBackedFile(folderToken, name, modifiedAt = 0, defaultOverwrite = true) {
     return {
         name,
         isFile: true,
@@ -56,7 +56,8 @@ function makeFolderBackedFile(folderToken, name, modifiedAt = 0) {
         async write(content, options = {}) {
             const format = requestedFormat(options);
             const payload = format === "binary" ? base64FromArrayBuffer(content) : content;
-            await localFs.folderCreateFile(folderToken, name, payload, options.overwrite !== false);
+            const overwrite = options.overwrite === undefined ? defaultOverwrite : options.overwrite !== false;
+            await localFs.folderCreateFile(folderToken, name, payload, overwrite);
         },
         async delete() {
             await localFs.fileDeleteInFolder(folderToken, name);
@@ -86,7 +87,12 @@ function makeLazyFolder(parentToken, name) {
     let pending = null;
     const load = async () => {
         if (!pending) {
-            pending = getChildDescriptor(parentToken, name).then((entry) => makeUxFolder(entry.token, entry.name, true, entry.nativePath));
+            pending = getChildDescriptor(parentToken, name)
+                .then((entry) => makeUxFolder(entry.token, entry.name, true, entry.nativePath))
+                .catch((err) => {
+                    pending = null;
+                    throw err;
+                });
         }
         return pending;
     };
@@ -131,7 +137,7 @@ function makeUxFolder(token, name, bySessionToken = false, nativePath) {
                 ? makeTokenBackedFile(entry.token, entry.name)
                 : makeUxFolder(entry.token, entry.name, true, entry.nativePath);
         },
-        createFile: async (fileName) => makeFolderBackedFile(token, fileName),
+        createFile: async (fileName, createOptions = {}) => makeFolderBackedFile(token, fileName, 0, createOptions?.overwrite !== false),
         async createFolder(folderName) {
             await localFs.folderCreateFolder(token, folderName);
             const entry = await getChildDescriptor(token, folderName);
@@ -195,7 +201,10 @@ function installOpenFileBridge() {
         const result = await original(options);
         if (!result) return null;
         const content = arrayBufferFromBase64(result.base64);
-        return { name: result.name, read: async () => content };
+        return {
+            name: result.name,
+            read: async (readOpts) => (requestedFormat(readOpts) === "utf8" ? new TextDecoder("utf-8").decode(new Uint8Array(content)) : content),
+        };
     };
 }
 

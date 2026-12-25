@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { playSound, playSoundFail } from "../../utils/playSound.js";
-import { readFailSoundFile, readSuccessSoundFile } from "../../utils/sharedInteractionSettings.js";
+import { readConcurrentReturnGroupEnabled, readFailSoundFile, readSuccessSoundFile } from "../../utils/sharedInteractionSettings.js";
 import { reportGenerateOutcome } from "../../utils/analytics.js";
 import {
     XLRH_RUN_DONE_RETAIN_MS,
@@ -37,6 +37,14 @@ function isAbortLike(error, signal) {
     return signal?.aborted || /取消|cancelled|aborted/i.test(message);
 }
 
+function abortRunBestEffort(run) {
+    try {
+        run?.abortController?.abort?.();
+    } catch (_) {
+        // Abort is best-effort.
+    }
+}
+
 function updateRunById(setRuns, runId, patch) {
     setRuns((runs) => runs.map((run) => (run.id === runId ? { ...run, ...patch } : run)));
 }
@@ -64,9 +72,12 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
     const [activeRuns, setActiveRuns] = useState(() => loadRecoveredRhRuns());
     const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
     const [cancelTargetId, setCancelTargetId] = useState(null);
+    const activeRunsRef = useRef(activeRuns);
     const runExecutorRef = useRef(runExecutor);
     const recoveryToastShownRef = useRef(false);
+    const retryingPlaceIdsRef = useRef(new Set());
 
+    activeRunsRef.current = activeRuns;
     runExecutorRef.current = runExecutor;
 
     const runningCount = countRhRunning(activeRuns);
@@ -92,18 +103,14 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
             );
         };
         tick();
-        const timer = setInterval(tick, 100);
+        const timer = setInterval(tick, 500);
         return () => clearInterval(timer);
     }, [isRunning]);
 
     useEffect(() => {
-        saveRecoveredRhRuns(activeRuns);
-    }, [activeRuns]);
-
-    useEffect(() => {
         const prune = () => setActiveRuns((prev) => pruneCompletedRhRuns(prev));
         prune();
-        const timer = setInterval(prune, 1000);
+        const timer = setInterval(prune, 15000);
         return () => clearInterval(timer);
     }, []);
 
@@ -116,7 +123,8 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
     }, [activeRuns, pushStatus]);
 
     const finishRun = useCallback(
-        (runId, meta, result, startTime) => {
+        (runId, meta, result, abortController, startTime) => {
+            if (abortController?.signal?.aborted) return;
             const status = acceptedStatus(result?.status);
             const resultDetail = withDisplayImageCount(result?.resultDetail);
             const elapsedSec = result?.elapsedSec ?? elapsedSeconds(startTime);
@@ -205,7 +213,7 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
                     updateRun: updateOneRun,
                     startTime,
                 })
-                .then((result) => finishRun(runId, meta, result, startTime))
+                .then((result) => finishRun(runId, meta, result, abortController, startTime))
                 .catch((error) => failRun(runId, meta, error, abortController, startTime));
         },
         [finishRun, failRun, updateRun]
@@ -218,15 +226,8 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
 
     const confirmCancelRun = useCallback(() => {
         if (cancelTargetId) {
-            setActiveRuns((runs) => {
-                const target = runs.find((run) => run.id === cancelTargetId);
-                try {
-                    target?.abortController?.abort?.();
-                } catch (_) {
-                    // Abort is best-effort.
-                }
-                return runs.map((run) => (run.id === cancelTargetId ? { ...run, status: "cancelled", progress: 100, stageText: "已取消", completedAt: Date.now() } : run));
-            });
+            abortRunBestEffort(activeRunsRef.current.find((run) => run.id === cancelTargetId));
+            setActiveRuns((runs) => runs.map((run) => (run.id === cancelTargetId ? { ...run, status: "cancelled", progress: 100, stageText: "已取消", completedAt: Date.now() } : run)));
             pushStatus("已取消任务", 3000);
         }
         setCancelTargetId(null);
@@ -239,12 +240,15 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
     }, []);
 
     const handleDismissRun = useCallback((runId) => {
+        abortRunBestEffort(activeRunsRef.current.find((run) => run.id === runId));
         setActiveRuns((runs) => runs.filter((run) => run.id !== runId));
     }, []);
 
     const retryPlaceForRun = useCallback(
         async (runId) => {
-            const run = activeRuns.find((item) => item.id === runId);
+            if (retryingPlaceIdsRef.current.has(runId)) return;
+            const runs = Array.isArray(activeRunsRef.current) ? activeRunsRef.current : [];
+            const run = runs.find((item) => item.id === runId);
             if (!run || run.placeStatus !== "pending") {
                 console.warn("[useRhParallelRunner] cannot retry place: run is not pending");
                 return;
@@ -254,16 +258,20 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
                 return;
             }
 
+            retryingPlaceIdsRef.current.add(runId);
             try {
                 pushStatus("正在重试贴回图片...", 3000);
                 const { performAutoPlace } = await import("../../utils/autoPlace.js");
+                const groupEnabled = typeof readConcurrentReturnGroupEnabled === "function"
+                    ? readConcurrentReturnGroupEnabled()
+                    : true;
                 await performAutoPlace(
                     run.placeSavedFileNames,
                     run.placeGroupName || "RunningHub 生成",
                     run.placeBounds,
                     run.placeToken,
                     run.placeDocId,
-                    { force: true }
+                    { force: true, group: groupEnabled }
                 );
                 updateRun(runId, { placeStatus: "placed", placeError: null });
                 pushStatus("贴回成功", 3000);
@@ -273,28 +281,27 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
                 const reason = error && typeof error === "object" && error.reason ? String(error.reason) : String(error);
                 updateRun(runId, canRetry ? { placeError: reason } : { placeStatus: "failed", placeError: reason });
                 pushStatus(canRetry ? "仍无法贴图，请稍后重试" : `贴回失败：${reason}`, canRetry ? 4000 : 5000);
+            } finally {
+                retryingPlaceIdsRef.current.delete(runId);
             }
         },
-        [activeRuns, pushStatus, updateRun]
+        [pushStatus, updateRun]
     );
 
     const enqueueRun = useCallback(
         (meta) => {
-            const plan = makeRhRunPlan(meta);
-            let accepted = false;
-            setActiveRuns((runs) => {
-                if (pickStartCapacity(runs, 1) <= 0) return runs;
-                accepted = true;
-                return appendXlrhRun(runs, plan.entry);
-            });
-
-            if (!accepted) {
+            const currentRuns = Array.isArray(activeRunsRef.current) ? activeRunsRef.current : [];
+            if (pickStartCapacity(currentRuns, 1) <= 0) {
                 pushStatus(`最多同时 ${RH_MAX_CONCURRENT} 个 RunningHub 任务，请等待或取消后再试`, 5000);
-                return;
+                return false;
             }
+            const plan = makeRhRunPlan(meta);
+            activeRunsRef.current = appendXlrhRun(currentRuns, plan.entry);
+            setActiveRuns((runs) => (runs.some((r) => r.id === plan.entry.id) ? runs : appendXlrhRun(runs, plan.entry)));
 
             pushStatus(meta?.isBatch ? "RunningHub 批处理运行中..." : "RunningHub 任务运行中...", 0);
             beginRunLifecycle(plan);
+            return true;
         },
         [pushStatus, beginRunLifecycle]
     );
@@ -302,27 +309,28 @@ export function useRhParallelRunner({ pushStatus, pushInvocation, runExecutor, s
     const enqueueBatchItemRuns = useCallback(
         async (items, options = {}) => {
             if (!items?.length) return 0;
-            const plans = makeRhBatchPlans(items);
-            const staggerMs = typeof options.staggerMs === "number" && options.staggerMs > 0 ? options.staggerMs : 0;
-            let toStart = [];
-
-            setActiveRuns((runs) => {
-                const take = pickStartCapacity(runs, plans.length);
-                if (take <= 0) return runs;
-                toStart = plans.slice(0, take);
-                return toStart.reduce((next, plan) => appendXlrhRun(next, plan.entry), runs);
-            });
-
-            if (toStart.length === 0) {
+            const currentRuns = Array.isArray(activeRunsRef.current) ? activeRunsRef.current : [];
+            const take = pickStartCapacity(currentRuns, items.length);
+            if (take <= 0) {
                 pushStatus(`最多同时 ${RH_MAX_CONCURRENT} 个 RunningHub 任务，请等待或取消后再试`, 5000);
                 return 0;
             }
+            const toStart = makeRhBatchPlans(items.slice(0, take));
+            activeRunsRef.current = toStart.reduce((next, plan) => appendXlrhRun(next, plan.entry), currentRuns);
+            setActiveRuns((runs) =>
+                toStart.reduce(
+                    (next, plan) => (next.some((r) => r.id === plan.entry.id) ? next : appendXlrhRun(next, plan.entry)),
+                    runs
+                )
+            );
 
+            const staggerMs = typeof options.staggerMs === "number" && options.staggerMs > 0 ? options.staggerMs : 0;
             pushStatus(`RunningHub：已提交 ${toStart.length} 个并行任务...`, 0);
             for (let index = 0; index < toStart.length; index += 1) {
                 if (staggerMs > 0 && index > 0) {
                     await new Promise((resolve) => setTimeout(resolve, staggerMs));
                 }
+                if (toStart[index].abortController?.signal?.aborted) continue;
                 beginRunLifecycle(toStart[index]);
             }
             return toStart.length;

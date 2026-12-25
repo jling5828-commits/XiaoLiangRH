@@ -60,26 +60,22 @@ function FormatChoice({ option, checked, onPick }) {
     );
 }
 
-function RangeLine({ label, value, min, max, step = 1, leftLabel, rightLabel, onChange }) {
+function RangeLine({ label, value, min, max, step = 1, onChange }) {
     return (
-        <div className="xlrh-upload-range-line">
-            <div className="xlrh-upload-range-caption">
-                <span>{label}</span>
-                <strong>{value}</strong>
-            </div>
-            <div className="xlrh-upload-range-control">
-                <span>{leftLabel ?? min}</span>
+        <div className="rh-personalization-slider-item xlrh-upload-range-line">
+            <label>{label}</label>
+            <div className="rh-personalization-slider-wrapper">
                 <input
                     type="range"
                     min={min}
                     max={max}
                     step={step}
                     value={value}
-                    className="xlrh-upload-slider"
+                    className="xlrh-slider xlrh-upload-slider"
                     onChange={(event) => onChange(Number.parseInt(event.target.value, 10))}
                 />
-                <span>{rightLabel ?? max}</span>
             </div>
+            <span className="rh-personalization-slider-val">{value}</span>
         </div>
     );
 }

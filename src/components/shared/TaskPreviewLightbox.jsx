@@ -11,12 +11,17 @@ function TaskPreviewLightbox({ src, title = "任务预览", onClose }) {
         return () => document.removeEventListener("keydown", handleKeyDown);
     }, [onClose]);
 
+    const handleClose = (event) => {
+        event.stopPropagation();
+        onClose?.();
+    };
+
     const content = (
-        <div className="xlrh-task-preview-backdrop" onClick={onClose}>
+        <div className="xlrh-task-preview-backdrop" onClick={handleClose}>
             <div className="xlrh-task-preview-dialog" role="dialog" aria-modal="true" aria-label={title} onClick={(event) => event.stopPropagation()}>
                 <img className="xlrh-task-preview-image" src={src} alt="" />
             </div>
-            <button type="button" className="xlrh-task-preview-close" onClick={onClose} title="关闭">×</button>
+            <button type="button" className="xlrh-task-preview-close" onClick={handleClose} title="关闭">×</button>
         </div>
     );
 
@@ -25,6 +30,9 @@ function TaskPreviewLightbox({ src, title = "任务预览", onClose }) {
 
 export function TaskPreviewThumb({ src, title = "查看大图" }) {
     const [open, setOpen] = useState(false);
+    useEffect(() => {
+        if (!src && open) setOpen(false);
+    }, [src, open]);
     if (!src) return <div className="rh-task-thumb" />;
 
     const openPreview = (event) => {

@@ -74,8 +74,12 @@ function shortenIntegerText(value) {
     return `${sign}${digits.slice(0, 5)}...${digits.slice(-4)}`;
 }
 
-function useRepeatingPress(onStep, stepRef, disabled) {
+function useRepeatingPress(onStep, stepRef, disabled, { atLower = false, atUpper = false } = {}) {
     const timers = useRef({ delay: null, ramp: null, interval: null });
+    const onStepRef = useRef(onStep);
+    onStepRef.current = onStep;
+    const activeSignRef = useRef(0);
+    const windowCleanupRef = useRef(null);
 
     const stop = useCallback(() => {
         const current = timers.current;
@@ -83,17 +87,40 @@ function useRepeatingPress(onStep, stepRef, disabled) {
         if (current.ramp != null) clearTimeout(current.ramp);
         if (current.interval != null) clearInterval(current.interval);
         timers.current = { delay: null, ramp: null, interval: null };
+        activeSignRef.current = 0;
+        if (windowCleanupRef.current) {
+            try { windowCleanupRef.current(); } catch (_) {}
+            windowCleanupRef.current = null;
+        }
     }, []);
 
     useEffect(() => stop, [stop]);
 
+    useEffect(() => {
+        if (disabled || (activeSignRef.current < 0 && atLower) || (activeSignRef.current > 0 && atUpper)) {
+            stop();
+        }
+    }, [disabled, atLower, atUpper, stop]);
+
     const start = useCallback((sign) => (event) => {
-        if (disabled) return;
+        if (disabled || (sign < 0 && atLower) || (sign > 0 && atUpper)) return;
         if (event.button != null && event.button !== 0) return;
         event.preventDefault();
-        onStep(sign * stepRef.current);
         stop();
-        const tick = () => onStep(sign * stepRef.current);
+        activeSignRef.current = sign;
+        onStepRef.current(sign * stepRef.current);
+        if (typeof window !== "undefined") {
+            const onEnd = () => stop();
+            window.addEventListener("pointerup", onEnd);
+            window.addEventListener("pointercancel", onEnd);
+            window.addEventListener("blur", onEnd);
+            windowCleanupRef.current = () => {
+                window.removeEventListener("pointerup", onEnd);
+                window.removeEventListener("pointercancel", onEnd);
+                window.removeEventListener("blur", onEnd);
+            };
+        }
+        const tick = () => onStepRef.current(sign * stepRef.current);
         timers.current.delay = window.setTimeout(() => {
             timers.current.delay = null;
             timers.current.interval = window.setInterval(tick, REPEAT_MS);
@@ -103,7 +130,7 @@ function useRepeatingPress(onStep, stepRef, disabled) {
                 timers.current.interval = window.setInterval(tick, REPEAT_FAST_MS);
             }, FAST_AFTER_MS);
         }, HOLD_START_MS);
-    }, [disabled, onStep, stepRef, stop]);
+    }, [atLower, atUpper, disabled, stepRef, stop]);
 
     return { start, stop };
 }
@@ -178,7 +205,7 @@ export function RhParamNumericStepper({
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState("");
     const math = useStepperMath({ value, variant, step, minProp, maxProp, onChange });
-    const hold = useRepeatingPress(math.applyDelta, stepRef, disabled);
+    const hold = useRepeatingPress(math.applyDelta, stepRef, disabled, { atLower: math.atLower, atUpper: math.atUpper });
 
     useEffect(() => {
         if (!editing || !inputRef.current) return;

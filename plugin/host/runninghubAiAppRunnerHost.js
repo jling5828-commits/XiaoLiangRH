@@ -14,6 +14,7 @@ import {
     rhQueryTaskResultV2Host,
     rhQueryTaskStatusStringHost,
     rhSubmitAiAppRunHost,
+    rhSubmitWorkflowRunHost,
 } from "./runninghubTaskApiHost.js";
 
 const DEFAULT_UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
@@ -79,9 +80,10 @@ function uploadBytesFromSpec(upload) {
 }
 
 function uploadErrorFromResponse(resp, fallbackMessage) {
-    const err = new Error(formatRhError({ status: resp?.status, code: resp?.code, message: resp?.message }) || fallbackMessage);
+    const err = new Error(formatRhError({ status: resp?.status, code: resp?.code, message: resp?.message, rawBody: resp?.rawBody }) || fallbackMessage);
     if (resp?.status != null) err.status = resp.status;
     if (resp?.code != null) err.code = resp.code;
+    if (resp?.rawBody) err.rawBody = resp.rawBody;
     return err;
 }
 
@@ -114,6 +116,7 @@ async function uploadBinaryFromHost(ctx, upload, hooks = {}) {
     const abort = timeoutSignal(ctx.signal, ctx.requestTimeoutMs || DEFAULT_UPLOAD_TIMEOUT_MS);
     const uploadUrl = rhJoinUrlHost(ctx.baseUrl, RH_PATH.UPLOAD_BINARY);
     let response;
+    let bodyText = "";
     try {
         response = await fetch(uploadUrl, {
             method: "POST",
@@ -124,19 +127,37 @@ async function uploadBinaryFromHost(ctx, upload, hooks = {}) {
             },
             signal: abort.signal,
         });
+        bodyText = await response.text();
     } catch (error) {
         if (abort.timedOut()) {
             const timeout = new Error(`上传超时（${Math.round((Number(ctx.requestTimeoutMs) || DEFAULT_UPLOAD_TIMEOUT_MS) / 1000)}秒）`);
             timeout.code = "RH_UPLOAD_TIMEOUT";
             throw timeout;
         }
-        throw makeRhHostNetworkError(uploadUrl, error, { stage: "上传" });
+        throw makeRhHostNetworkError(uploadUrl, error, { stage: "上传", signal: ctx.signal });
     } finally {
         abort.dispose();
     }
 
-    const bodyText = await response.text().catch(() => "");
-    if (!response.ok) throw uploadErrorFromResponse({ status: response.status, message: response.statusText || "" }, "上传失败");
+    if (!response.ok) {
+        let parsed = null;
+        try {
+            parsed = bodyText ? JSON.parse(bodyText) : null;
+        } catch {
+            parsed = null;
+        }
+        const parsedMsg = textOf(parsed?.msg || parsed?.message);
+        const parsedCode = parsed && typeof parsed === "object" && parsed.code != null ? parsed.code : undefined;
+        throw uploadErrorFromResponse(
+            {
+                status: response.status,
+                code: parsedCode,
+                message: parsedMsg || response.statusText || "",
+                rawBody: bodyText ? String(bodyText).slice(0, 500) : undefined,
+            },
+            "上传失败"
+        );
+    }
     let json;
     try {
         json = JSON.parse(bodyText || "{}");
@@ -167,7 +188,9 @@ const hostRunnerServices = Object.freeze({
     defaultBaseUrl: RH_DEFAULT_BASE_URL,
     canonicalWebappId: webappIdToCanonicalStringHost,
     uploadBinary: uploadBinaryFromHost,
-    submitRun: (ctx, payload) => rhSubmitAiAppRunHost(ctx.baseUrl, ctx.apiKey, payload, httpOptions(ctx)),
+    submitRun: (ctx, payload) => ctx.resourceType === "workflow"
+        ? rhSubmitWorkflowRunHost(ctx.baseUrl, ctx.apiKey, payload, httpOptions(ctx))
+        : rhSubmitAiAppRunHost(ctx.baseUrl, ctx.apiKey, payload, httpOptions(ctx)),
     cancelTask: (ctx, taskId) => rhCancelTaskHost(ctx.baseUrl, ctx.apiKey, taskId, httpOptions(ctx)),
     queryStatus: (ctx, taskId) => rhQueryTaskStatusStringHost(ctx.baseUrl, ctx.apiKey, taskId, httpOptions(ctx)),
     queryResultV2: (ctx, taskId) => rhQueryTaskResultV2Host(ctx.baseUrl, ctx.apiKey, taskId, httpOptions(ctx)),

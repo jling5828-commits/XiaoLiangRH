@@ -1,0 +1,1287 @@
+/* Shared Architecture 3 (Recipe Strip + Asymmetric Bento + Filmstrip) layout system
+   used uniformly across RunningHub, ComfyUI, and ForgeUI workbenches. */
+
+.arch3-workbench {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 8px 16px !important;
+    box-sizing: border-box;
+    min-width: 0;
+}
+
+/* 1. Horizontal Quick Strip (Saved Apps / Workflows / Presets) */
+.arch3-strip-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+}
+
+.arch3-strip-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0 2px;
+}
+
+.arch3-strip-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(186, 198, 218, 0.8);
+    min-width: 0;
+    white-space: nowrap;
+}
+
+.arch3-conn-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    background: rgba(148, 163, 184, 0.5);
+}
+
+.arch3-conn-dot.is-ok {
+    background: #34d399;
+    box-shadow: 0 0 6px rgba(52, 211, 153, 0.55);
+}
+
+.arch3-strip-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+
+.arch3-strip-action-btn {
+    border: 0;
+    background: transparent;
+    padding: 2px 5px;
+    border-radius: 5px;
+    color: #f5b553;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.arch3-strip-action-btn:hover:not(:disabled) {
+    background: rgba(245, 181, 83, 0.14);
+    color: #ffd084;
+}
+
+.arch3-strip-action-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-strip-action-btn {
+    color: #f5b553 !important;
+    -webkit-text-fill-color: #f5b553 !important;
+}
+
+.arch3-strip-scroll {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 1px 1px 4px;
+    scrollbar-width: thin;
+}
+
+.arch3-strip-scroll::-webkit-scrollbar {
+    height: 3px;
+}
+
+.arch3-strip-scroll::-webkit-scrollbar-thumb {
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.arch3-pill {
+    flex: 0 0 auto;
+    min-width: 78px;
+    max-width: 144px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 6px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    background: rgba(23, 27, 36, 0.88);
+    color: rgba(235, 241, 250, 0.9);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.arch3-pill:hover:not(:disabled) {
+    border-color: rgba(245, 181, 83, 0.42);
+    background: rgba(30, 35, 48, 0.94);
+}
+
+.arch3-pill.is-active {
+    border-color: rgba(245, 181, 83, 0.62);
+    background: rgba(245, 181, 83, 0.16);
+    box-shadow: inset 0 0 0 1px rgba(245, 181, 83, 0.14);
+}
+
+.arch3-pill.is-empty {
+    border-style: dashed;
+    border-color: rgba(255, 255, 255, 0.16);
+    background: rgba(20, 24, 33, 0.56);
+    min-width: 140px;
+}
+
+.arch3-pill:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+}
+
+.arch3-pill-name {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.2;
+}
+
+.arch3-pill-sub {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 9.5px;
+    color: rgba(164, 178, 200, 0.78);
+    line-height: 1.2;
+}
+
+.arch3-pill.is-active .arch3-pill-sub {
+    color: #ffd084;
+}
+
+/* 2. Asymmetric Bento Grid (Left Visual Capture 43% + Right Spec & Action Stack 57%)
+   Locked to identical 204px height across RunningHub, Banana, ComfyUI, and ForgeUI */
+:root {
+    --arch3-bento-height: 204px;
+}
+
+.arch3-bento-grid {
+    display: grid;
+    grid-template-columns: minmax(122px, 43%) minmax(0, 57%);
+    gap: 8px;
+    height: var(--arch3-bento-height);
+    min-height: var(--arch3-bento-height);
+    align-items: stretch;
+    min-width: 0;
+}
+
+.arch3-bento-tile {
+    min-width: 0;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    background: rgba(23, 27, 36, 0.86);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    backdrop-filter: blur(var(--rh-blur, 10px));
+    -webkit-backdrop-filter: blur(var(--rh-blur, 10px));
+    box-sizing: border-box;
+}
+
+.arch3-bento-capture {
+    height: 100%;
+    min-height: 0;
+    padding: 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.arch3-bento-head {
+    height: 22px;
+    min-height: 22px;
+    flex: 0 0 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 0;
+}
+
+.arch3-bento-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    font-size: 11px;
+    font-weight: 700;
+    color: rgba(235, 241, 250, 0.9);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.arch3-bento-label svg {
+    width: 13px;
+    height: 13px;
+    flex: 0 0 auto;
+    color: #f5b553;
+}
+
+.arch3-bento-count-tag {
+    flex: 0 0 auto;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(245, 181, 83, 0.16);
+    color: #ffd084;
+    font-size: 9.5px;
+    font-weight: 600;
+}
+
+.arch3-bento-capture-body {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.arch3-bento-capture-body .rh-xlup-field,
+.arch3-bento-capture-body .xlup-main-section {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.arch3-bento-capture-body .xlup-main-preview {
+    flex: 1 1 auto;
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: hidden;
+    border-color: rgba(255, 255, 255, 0.1);
+    border-radius: 8px;
+    background-color: rgba(11, 14, 21, 0.72);
+}
+
+.arch3-bento-capture-body .xlup-main-preview img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+}
+
+.arch3-bento-empty-capture {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    border: 1px dashed rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    background: rgba(11, 14, 21, 0.56);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 8px;
+    text-align: center;
+    color: rgba(164, 178, 200, 0.72);
+    font-size: 10.5px;
+    box-sizing: border-box;
+}
+
+.arch3-bento-right {
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.arch3-bento-spec {
+    flex: 1 1 0;
+    min-height: 0;
+    padding: 7px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 4px;
+}
+
+.arch3-bento-url-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px;
+    align-items: center;
+}
+
+.arch3-bento-url-row .comfy-url-input {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 11px;
+    border-radius: 6px;
+    background: rgba(11, 14, 21, 0.78);
+    border-color: rgba(255, 255, 255, 0.1);
+}
+
+.arch3-bento-url-row .comfy-connect-btn {
+    height: 26px;
+    min-height: 26px;
+    min-width: 44px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 11px;
+}
+
+.arch3-bento-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 5px;
+    font-size: 10px;
+    color: rgba(164, 178, 200, 0.8);
+}
+
+.arch3-bento-meta-val {
+    color: #ffd084;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.arch3-bento-action {
+    flex: 1 1 0;
+    min-height: 0;
+    padding: 7px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 4px;
+}
+
+.arch3-bento-run-btn {
+    width: 100%;
+    height: 32px !important;
+    min-height: 32px !important;
+    margin: 0 !important;
+    padding: 0 10px !important;
+    font-size: 12px !important;
+    border-radius: 8px !important;
+}
+
+.arch3-repeat-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+}
+
+.arch3-repeat-chip {
+    height: 22px;
+    padding: 0 4px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 6px;
+    background: rgba(13, 17, 24, 0.78);
+    color: rgba(203, 213, 225, 0.88);
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.arch3-repeat-chip:hover:not(:disabled) {
+    border-color: rgba(245, 181, 83, 0.5);
+    background: rgba(245, 181, 83, 0.16);
+    color: #ffd084;
+}
+
+.arch3-repeat-chip:disabled {
+    opacity: 0.36;
+    cursor: not-allowed;
+}
+
+.arch3-status-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 5px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
+    background: rgba(18, 22, 30, 0.78);
+}
+
+.arch3-status-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: rgba(203, 213, 225, 0.86);
+}
+
+.arch3-status-line > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.arch3-status-error {
+    font-size: 11px;
+    color: #fca5a5;
+    line-height: 1.35;
+}
+
+/* Additional Image Slots Card below Bento */
+.arch3-multiref-card {
+    padding: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    background: rgba(20, 24, 33, 0.82);
+}
+
+.arch3-multiref-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+    gap: 6px;
+}
+
+/* Inline Preset Bar inside RH Param Card */
+.arch3-rh-preset-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-bottom: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    flex-wrap: wrap;
+}
+
+.arch3-mini-pill-btn {
+    height: 22px;
+    padding: 0 7px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 6px;
+    background: rgba(13, 17, 24, 0.72);
+    color: rgba(214, 224, 238, 0.88);
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.arch3-mini-pill-btn:hover:not(:disabled) {
+    border-color: rgba(245, 181, 83, 0.45);
+    background: rgba(245, 181, 83, 0.14);
+}
+
+.arch3-mini-pill-btn.is-active {
+    border-color: rgba(245, 181, 83, 0.56);
+    background: rgba(245, 181, 83, 0.2);
+    color: #ffd084;
+}
+
+.arch3-mini-pill-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+/* 3. Shared Horizontal Filmstrip */
+.arch3-filmstrip {
+    display: flex;
+    flex-direction: row;
+    gap: 7px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 2px 1px 8px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    scrollbar-width: thin;
+}
+
+.arch3-filmstrip::-webkit-scrollbar {
+    height: 3px;
+}
+
+.arch3-filmstrip::-webkit-scrollbar-thumb {
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.arch3-film-item {
+    width: 72px;
+    flex: 0 0 72px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.arch3-film-thumb-wrap {
+    position: relative;
+    width: 72px;
+    height: 72px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(13, 17, 24, 0.86);
+}
+
+.arch3-film-item.is-running .arch3-film-thumb-wrap {
+    border-color: rgba(245, 181, 83, 0.65);
+    box-shadow: 0 0 0 1px rgba(245, 181, 83, 0.16);
+}
+
+.arch3-film-item.is-error .arch3-film-thumb-wrap {
+    border-color: rgba(248, 113, 113, 0.52);
+}
+
+.arch3-film-thumb-wrap .rh-task-thumb,
+.arch3-film-thumb-wrap img {
+    width: 100% !important;
+    height: 100% !important;
+    border-radius: 0 !important;
+    object-fit: cover;
+    display: block;
+}
+
+.arch3-film-placeholder {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    font-weight: 700;
+    color: rgba(245, 181, 83, 0.88);
+    background: linear-gradient(145deg, rgba(28, 34, 48, 0.9), rgba(16, 20, 29, 0.95));
+}
+
+.arch3-film-running-overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: rgba(10, 13, 20, 0.56);
+    pointer-events: none;
+}
+
+.arch3-film-running-overlay span {
+    padding: 2px 6px;
+    border-radius: 99px;
+    background: rgba(245, 181, 83, 0.22);
+    border: 1px solid rgba(245, 181, 83, 0.5);
+    color: #ffd084;
+    font-size: 9.5px;
+    font-weight: 700;
+}
+
+.arch3-film-badge {
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 4px;
+    height: 18px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.arch3-film-badge.is-action {
+    background: rgba(245, 181, 83, 0.92);
+    color: #14110b;
+    cursor: pointer;
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-film-badge.is-action {
+    color: #14110b !important;
+    -webkit-text-fill-color: #14110b !important;
+}
+
+.arch3-film-badge.is-ok {
+    background: rgba(12, 16, 24, 0.78);
+    color: #6ee7b7;
+}
+
+.arch3-film-badge.is-err {
+    background: rgba(220, 38, 38, 0.84);
+    color: #fff;
+}
+
+.arch3-film-badge.is-cancelled,
+.arch3-film-badge.is-queued {
+    background: rgba(15, 23, 42, 0.82);
+    color: rgba(203, 213, 225, 0.88);
+}
+
+.arch3-film-close {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 50%;
+    background: rgba(12, 16, 24, 0.82);
+    color: #fff;
+    font-size: 11px;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+}
+
+.arch3-film-item:hover .arch3-film-close {
+    opacity: 1;
+}
+
+.arch3-film-caption {
+    font-size: 9.5px;
+    color: rgba(164, 178, 200, 0.78);
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.arch3-detail-toggle {
+    height: 20px;
+    padding: 0 6px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.05);
+    color: rgba(203, 213, 225, 0.84);
+    font: inherit;
+    font-size: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.arch3-detail-toggle:hover {
+    border-color: rgba(245, 181, 83, 0.45);
+    color: #ffd084;
+}
+
+/* Compact Forge Batch Stepper inside Right Bento Action Tile */
+.arch3-batch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.arch3-batch-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.arch3-batch-stepper button {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 6px;
+    background: rgba(13, 17, 24, 0.82);
+    color: rgba(236, 242, 252, 0.9);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.arch3-batch-stepper button:hover:not(:disabled) {
+    border-color: rgba(245, 181, 83, 0.5);
+    background: rgba(245, 181, 83, 0.15);
+}
+
+.arch3-batch-stepper button:disabled {
+    opacity: 0.35;
+    cursor: default;
+}
+
+/* Compact RhWorkbenchAppSelect inside Right Bento Tile */
+.arch3-bento-spec .rh-work-app-control-box {
+    min-height: 28px;
+    height: 28px;
+    border-radius: 7px;
+}
+
+.arch3-bento-spec .xlrh-param-select-box {
+    min-height: 28px;
+    height: 28px;
+    border-radius: 7px;
+}
+
+.arch3-bento-spec .comfy-workflow-select {
+    height: 28px;
+}
+
+.arch3-bento-spec .comfy-workflow-select .xlrh-param-select-box {
+    min-height: 28px;
+    height: 28px;
+}
+
+
+/* ==========================================================================
+   Global Pixel-Aligned TopBar & Unified Obsidian + Warm Amber Color System
+   ========================================================================== */
+
+.rh-shell-container {
+    scrollbar-gutter: stable;
+}
+
+/* Pixel-identical TopBar across RunningHub, Banana, ComfyUI, and ForgeUI */
+.rh-shell-container .rh-balance-bar,
+.rh-shell-container .rh-balance-bar.comfy-topbar,
+.rh-shell-container .rh-balance-bar.comfy-topbar.banana-balance-bar,
+.rh-shell-container .rh-balance-bar.comfy-topbar.forge-topbar {
+    width: calc(100% - 16px) !important;
+    max-width: calc(100% - 16px) !important;
+    height: 46px !important;
+    min-height: 46px !important;
+    margin: 8px 8px 0 !important;
+    padding: 6px 10px !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    border-radius: 10px !important;
+    background: rgba(22, 26, 35, 0.9) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+    box-sizing: border-box !important;
+}
+
+.rh-balance-icon {
+    width: 28px !important;
+    height: 28px !important;
+    flex: 0 0 28px !important;
+}
+
+/* RunningHub Full-Width App Dropdown & Warm Amber Card Selection */
+.rh-work-app-dropdown,
+.rh-app-select-dropdown {
+    background: rgba(16, 20, 29, 0.98) !important;
+    border: 1px solid rgba(245, 181, 83, 0.28) !important;
+    border-radius: 11px !important;
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.56) !important;
+}
+
+.rh-work-app-dropdown .rh-work-app-item,
+.rh-app-select-dropdown .rh-app-select-item-card {
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    background: rgba(23, 28, 39, 0.9) !important;
+    border-radius: 9px !important;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.rh-work-app-dropdown .rh-work-app-item:hover,
+.rh-app-select-dropdown .rh-app-select-item-card:hover {
+    border-color: rgba(245, 181, 83, 0.42) !important;
+    background: rgba(31, 37, 51, 0.96) !important;
+}
+
+.rh-work-app-dropdown .rh-work-app-item.selected,
+.rh-work-app-dropdown .rh-work-app-item.is-selected,
+.rh-work-app-dropdown .rh-work-app-item.active,
+.rh-app-select-dropdown .rh-app-select-item-card.selected,
+.rh-app-select-dropdown .rh-app-select-item-card.active {
+    border-color: rgba(245, 181, 83, 0.68) !important;
+    background: rgba(245, 181, 83, 0.13) !important;
+    box-shadow: inset 0 0 0 1px rgba(245, 181, 83, 0.18) !important;
+}
+
+.rh-work-app-card-thumbnail {
+    min-height: 82px !important;
+    padding: 5px !important;
+    background: rgba(10, 13, 20, 0.72) !important;
+}
+
+.rh-work-app-site-badge {
+    top: 6px !important;
+    left: 6px !important;
+    padding: 1px 5px !important;
+    font-size: 9.5px !important;
+}
+
+.rh-work-app-add-icon {
+    border-color: rgba(245, 181, 83, 0.45) !important;
+    color: #ffd084 !important;
+}
+
+/* Unified Warm Amber Accent Across Controls, Toggles, Sliders, Buttons, Selects & Modals */
+.rh-toggle input:checked + .rh-toggle-slider {
+    background: #f5b553 !important;
+    border-color: rgba(255, 224, 155, 0.5) !important;
+}
+
+.xlrh-slider,
+.rh-upload-setting-slider {
+    height: 5px;
+    accent-color: #f5b553;
+}
+
+.xlrh-slider::-webkit-slider-thumb,
+.rh-upload-setting-slider::-webkit-slider-thumb {
+    width: 13px;
+    height: 13px;
+    background: #f5b553 !important;
+    border-color: #14110b !important;
+}
+
+.rh-upload-setting-value,
+.rh-personalization-slider-val,
+.rh-longedge-mark.active {
+    color: #ffd084 !important;
+}
+
+.rh-shell-container.rh-custom-text-color .rh-upload-setting-value,
+.rh-shell-container.rh-custom-text-color .rh-personalization-slider-val,
+.rh-shell-container.rh-custom-text-color .rh-longedge-mark.active {
+    color: #ffd084 !important;
+    -webkit-text-fill-color: #ffd084 !important;
+}
+
+.rh-interaction-tone-btn.active,
+.rh-theme-mode-btn.is-active,
+.rh-work-btn-primary,
+.xl-btn.xl-btn-primary,
+.banana-third-name-dialog .xl-popup-actions .xl-btn:nth-child(2) {
+    background: linear-gradient(135deg, #f5b553 0%, #df912a 100%) !important;
+    border: 1px solid rgba(255, 224, 155, 0.44) !important;
+    color: #14110b !important;
+    font-weight: 700 !important;
+    box-shadow: 0 3px 10px rgba(245, 181, 83, 0.24) !important;
+}
+
+.rh-shell-container.rh-custom-text-color .rh-interaction-tone-btn.active,
+.rh-shell-container.rh-custom-text-color .rh-theme-mode-btn.is-active,
+.rh-shell-container.rh-custom-text-color .rh-work-btn-primary,
+.rh-shell-container.rh-custom-text-color .xl-btn.xl-btn-primary {
+    color: #14110b !important;
+    -webkit-text-fill-color: #14110b !important;
+}
+
+.rh-folder-btn {
+    border-color: rgba(245, 181, 83, 0.36) !important;
+    background: rgba(245, 181, 83, 0.14) !important;
+    color: #ffd084 !important;
+}
+
+.rh-folder-btn:hover:not(:disabled) {
+    border-color: rgba(245, 181, 83, 0.6) !important;
+    background: rgba(245, 181, 83, 0.24) !important;
+}
+
+.rh-folder-btn-muted {
+    border-color: rgba(255, 255, 255, 0.12) !important;
+    background: rgba(255, 255, 255, 0.06) !important;
+    color: rgba(226, 232, 240, 0.88) !important;
+}
+
+.rh-folder-btn-danger {
+    border-color: rgba(248, 113, 113, 0.36) !important;
+    background: rgba(248, 113, 113, 0.14) !important;
+    color: #fca5a5 !important;
+}
+
+.rh-key-field-card.is-active {
+    border-color: rgba(245, 181, 83, 0.5) !important;
+    background: rgba(245, 181, 83, 0.07) !important;
+}
+
+.rh-key-field-badge {
+    border-color: rgba(245, 181, 83, 0.45) !important;
+    background: rgba(245, 181, 83, 0.18) !important;
+    color: #ffd084 !important;
+}
+
+.xlrh-param-select-item--active,
+.xlrh-param-select-item:hover {
+    background: rgba(245, 181, 83, 0.15) !important;
+    color: #ffd084 !important;
+}
+
+.rh-work-app-control-box:hover,
+.rh-work-app-control-box.is-dropdown-open,
+.rh-settings-input:focus,
+.comfy-url-input:focus,
+.forge-text-input:focus,
+.banana-prompt-editor:focus-within,
+.rh-param-textarea:focus {
+    border-color: rgba(245, 181, 83, 0.52) !important;
+}
+
+.rh-task-platform-badge {
+    border-color: rgba(245, 181, 83, 0.32) !important;
+    background: rgba(245, 181, 83, 0.1) !important;
+    color: #ffd084 !important;
+}
+
+.rh-task-status.running {
+    background: #f5b553 !important;
+    box-shadow: 0 0 0 3px rgba(245, 181, 83, 0.2) !important;
+}
+
+
+/* ==========================================================================
+   Personalization Glass & Ambient Tint (Dark Mode) + Complete Porcelain Light Mode
+   ========================================================================== */
+
+.rh-shell-container.rh-theme-dark {
+    background:
+        radial-gradient(circle at 86% -4%, rgba(var(--rh-theme-start-rgb, 245, 181, 83), 0.09), transparent 46%),
+        radial-gradient(circle at 12% 100%, rgba(var(--rh-theme-end-rgb, 223, 145, 42), 0.06), transparent 48%),
+        #10131a !important;
+}
+
+.rh-shell-container.rh-theme-dark .xlrh-card,
+.rh-shell-container.rh-theme-dark .xlrh-card.rh-config-card,
+.rh-shell-container.rh-theme-dark .xlrh-card.rh-interaction-card,
+.rh-shell-container.rh-theme-dark .xlrh-card.rh-personalization-card,
+.rh-shell-container.rh-theme-dark .arch3-bento-tile,
+.rh-shell-container.rh-theme-dark .banana-bento-tile,
+.rh-shell-container.rh-theme-dark .arch3-multiref-card,
+.rh-shell-container.rh-theme-dark .banana-bento-multiref-card {
+    background:
+        linear-gradient(
+            135deg,
+            rgba(var(--rh-theme-start-rgb, 245, 181, 83), 0.045),
+            rgba(var(--rh-theme-end-rgb, 223, 145, 42), 0.025)
+        ),
+        rgba(23, 27, 36, calc(0.28 + var(--rh-opacity, 0.9) * 0.66)) !important;
+    backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+    -webkit-backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+}
+
+/* Real Glassmorphism When Custom Background Is Active (0% = clear glass, 100% = solid card; default 90% + 5px) */
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .xlrh-card,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .xlrh-card.rh-config-card,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .xlrh-card.rh-interaction-card,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .xlrh-card.rh-personalization-card,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .arch3-bento-tile,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .banana-bento-tile,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .arch3-multiref-card,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .banana-bento-multiref-card,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .arch3-status-strip,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .xlrh-product-mode-panel,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .arch3-settings-tabbar,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .rh-balance-bar,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .rh-balance-bar.comfy-topbar,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .rh-balance-bar.comfy-topbar.banana-balance-bar,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .rh-balance-bar.comfy-topbar.forge-topbar {
+    background:
+        linear-gradient(
+            135deg,
+            rgba(var(--rh-theme-start-rgb, 245, 181, 83), calc(var(--rh-opacity, 0.9) * 0.05)),
+            rgba(var(--rh-theme-end-rgb, 223, 145, 42), calc(var(--rh-opacity, 0.9) * 0.03))
+        ),
+        rgba(16, 20, 28, var(--rh-opacity, 0.9)) !important;
+    backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+    -webkit-backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+}
+
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .rh-balance-item,
+.rh-shell-container.rh-theme-dark.rh-has-custom-bg .rh-balance-value {
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.72);
+}
+
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .xlrh-card,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .xlrh-card.rh-config-card,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .xlrh-card.rh-interaction-card,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .xlrh-card.rh-personalization-card,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .arch3-bento-tile,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .banana-bento-tile,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .arch3-multiref-card,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .banana-bento-multiref-card,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .arch3-status-strip,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .xlrh-product-mode-panel,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .arch3-settings-tabbar,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .rh-balance-bar,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .rh-balance-bar.comfy-topbar,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .rh-balance-bar.comfy-topbar.banana-balance-bar,
+.rh-shell-container.rh-theme-light.rh-has-custom-bg .rh-balance-bar.comfy-topbar.forge-topbar {
+    background:
+        linear-gradient(
+            135deg,
+            rgba(var(--rh-theme-start-rgb, 245, 181, 83), calc(var(--rh-opacity, 0.9) * 0.05)),
+            rgba(var(--rh-theme-end-rgb, 230, 162, 60), calc(var(--rh-opacity, 0.9) * 0.03))
+        ),
+        rgba(255, 255, 255, var(--rh-opacity, 0.9)) !important;
+    backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+    -webkit-backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+}
+
+.rh-shell-container.rh-theme-light {
+    --rh-copy: #181c24;
+    --rh-copy-dim: #475569;
+    --rh-copy-soft: #64748b;
+    --rh-panel-line: rgba(15, 23, 42, 0.11);
+    --rh-panel-line-strong: rgba(217, 119, 6, 0.45);
+    --rh-panel-bg: #ffffff;
+    --rh-panel-bg-strong: #f8fafc;
+    --rh-panel-text: #181c24;
+    --rh-panel-muted: #526075;
+    --xlrh-panel-card-text: #181c24;
+    --xlrh-panel-card-note: #526075;
+    background:
+        radial-gradient(circle at 86% -6%, rgba(var(--rh-theme-start-rgb, 245, 181, 83), calc(0.1 + var(--rh-opacity, 0.14) * 0.24)), transparent 48%),
+        radial-gradient(circle at 12% 100%, rgba(var(--rh-theme-end-rgb, 230, 162, 60), calc(0.06 + var(--rh-opacity, 0.14) * 0.16)), transparent 50%),
+        #eef1f6 !important;
+    color: #181c24 !important;
+}
+
+.rh-shell-container.rh-theme-light .xlrh-product-mode-panel,
+.rh-shell-container.rh-theme-light .arch3-settings-tabbar {
+    background: rgba(255, 255, 255, 0.92) !important;
+    border-color: rgba(15, 23, 42, 0.1) !important;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05) !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .xlrh-product-mode-item,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-settings-tab {
+    color: #475569 !important;
+    -webkit-text-fill-color: #475569 !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .xlrh-product-mode-item:hover,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-settings-tab:hover {
+    background: rgba(15, 23, 42, 0.05) !important;
+    color: #0f172a !important;
+    -webkit-text-fill-color: #0f172a !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .xlrh-product-mode-item.is-current,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-settings-tab.is-active,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-settings-tab.is-active svg {
+    color: #14110b !important;
+    -webkit-text-fill-color: #14110b !important;
+}
+
+.rh-shell-container.rh-theme-light .rh-balance-bar,
+.rh-shell-container.rh-theme-light .rh-balance-bar.comfy-topbar,
+.rh-shell-container.rh-theme-light .rh-balance-bar.comfy-topbar.banana-balance-bar,
+.rh-shell-container.rh-theme-light .rh-balance-bar.comfy-topbar.forge-topbar {
+    background: rgba(255, 255, 255, 0.94) !important;
+    border-color: rgba(15, 23, 42, 0.1) !important;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05) !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-balance-item,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-balance-item * {
+    color: #334155 !important;
+    -webkit-text-fill-color: #334155 !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-balance-value {
+    color: #b45309 !important;
+    -webkit-text-fill-color: #b45309 !important;
+}
+
+.rh-shell-container.rh-theme-light .rh-balance-bar-right .icon-btn {
+    border-color: rgba(15, 23, 42, 0.1) !important;
+    background: #f1f5f9 !important;
+    color: #334155 !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-balance-bar-right .icon-btn svg {
+    color: #334155 !important;
+}
+
+.rh-shell-container.rh-theme-light .rh-balance-bar-right .icon-btn:hover {
+    border-color: rgba(217, 119, 6, 0.45) !important;
+    background: rgba(245, 181, 83, 0.18) !important;
+    color: #181c24 !important;
+}
+
+.rh-shell-container.rh-theme-light .xlrh-card,
+.rh-shell-container.rh-theme-light .xlrh-card.rh-config-card,
+.rh-shell-container.rh-theme-light .xlrh-card.rh-interaction-card,
+.rh-shell-container.rh-theme-light .xlrh-card.rh-personalization-card,
+.rh-shell-container.rh-theme-light .arch3-bento-tile,
+.rh-shell-container.rh-theme-light .banana-bento-tile,
+.rh-shell-container.rh-theme-light .arch3-multiref-card,
+.rh-shell-container.rh-theme-light .banana-bento-multiref-card,
+.rh-shell-container.rh-theme-light .arch3-status-strip {
+    background:
+        linear-gradient(
+            135deg,
+            rgba(var(--rh-theme-start-rgb, 245, 181, 83), 0.03),
+            rgba(var(--rh-theme-end-rgb, 230, 162, 60), 0.02)
+        ),
+        rgba(255, 255, 255, calc(0.42 + var(--rh-opacity, 0.9) * 0.54)) !important;
+    backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+    -webkit-backdrop-filter: blur(var(--rh-blur, 5px)) !important;
+    border-color: rgba(15, 23, 42, 0.1) !important;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04) !important;
+    color: #181c24 !important;
+}
+
+.rh-shell-container.rh-theme-light .card-header {
+    background: rgba(15, 23, 42, 0.025) !important;
+    border-bottom-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+.rh-shell-container.rh-theme-light .card-header:hover {
+    background: rgba(15, 23, 42, 0.045) !important;
+}
+
+.rh-shell-container.rh-theme-light .arch3-toggle-tile,
+.rh-shell-container.rh-theme-light .arch3-settings-color-grid .rh-personalization-color-item,
+.rh-shell-container.rh-theme-light .rh-interaction-section-box,
+.rh-shell-container.rh-theme-light .rh-key-field-card,
+.rh-shell-container.rh-theme-light .rh-task-item,
+.rh-shell-container.rh-theme-light .arch3-bento-empty-capture,
+.rh-shell-container.rh-theme-light .xlup-main-preview,
+.rh-shell-container.rh-theme-light .xlrh-param-select-box,
+.rh-shell-container.rh-theme-light .banana-param-trigger,
+.rh-shell-container.rh-theme-light .banana-bento-model-readout,
+.rh-shell-container.rh-theme-light .banana-bento-chip,
+.rh-shell-container.rh-theme-light .banana-bento-mini-stepper button,
+.rh-shell-container.rh-theme-light .banana-bento-route-pill,
+.rh-shell-container.rh-theme-light .arch3-batch-stepper button,
+.rh-shell-container.rh-theme-light .arch3-repeat-chip,
+.rh-shell-container.rh-theme-light .arch3-mini-pill-btn,
+.rh-shell-container.rh-theme-light .banana-prompt-editor,
+.rh-shell-container.rh-theme-light .banana-prompt-textarea,
+.rh-shell-container.rh-theme-light .banana-prompt-preset-btn,
+.rh-shell-container.rh-theme-light .rh-param-row,
+.rh-shell-container.rh-theme-light .rh-param-slider-value-input,
+.rh-shell-container.rh-theme-light .rh-param-textarea,
+.rh-shell-container.rh-theme-light .rh-settings-input,
+.rh-shell-container.rh-theme-light .comfy-url-input,
+.rh-shell-container.rh-theme-light .forge-text-input,
+.rh-shell-container.rh-theme-light .rh-theme-mode-btn:not(.is-active),
+.rh-shell-container.rh-theme-light .rh-key-mode-btn:not(.is-active),
+.rh-shell-container.rh-theme-light .rh-interaction-tone-btn:not(.active),
+.rh-shell-container.rh-theme-light .rh-work-app-control-box,
+.rh-shell-container.rh-theme-light .arch3-pill,
+.rh-shell-container.rh-theme-light .banana-recipe-pill,
+.rh-shell-container.rh-theme-light .banana-bento-action-row .banana-prompt-optimize-btn,
+.rh-shell-container.rh-theme-light .xlrh-stepper,
+.rh-shell-container.rh-theme-light .forge-mini-btn,
+.rh-shell-container.rh-theme-light .forge-preset-manager-btn {
+    background: #f4f6fa !important;
+    border-color: rgba(15, 23, 42, 0.12) !important;
+    color: #181c24 !important;
+}
+
+.rh-shell-container.rh-theme-light .xlrh-stepper {
+    color-scheme: light;
+}
+
+.rh-shell-container.rh-theme-light .xlrh-stepper-btn {
+    background: rgba(15, 23, 42, 0.04);
+    border-color: rgba(15, 23, 42, 0.1);
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-status-error,
+.rh-shell-container.rh-custom-text-color .rh-folder-btn-danger {
+    color: #fca5a5 !important;
+    -webkit-text-fill-color: #fca5a5 !important;
+}
+
+.rh-shell-container.rh-custom-text-color .rh-work-node-err-item {
+    color: #ffb8bf !important;
+    -webkit-text-fill-color: #ffb8bf !important;
+}
+
+.rh-shell-container.rh-custom-text-color .rh-key-field-badge,
+.rh-shell-container.rh-custom-text-color .rh-task-platform-badge,
+.rh-shell-container.rh-custom-text-color .rh-folder-btn:not(.rh-folder-btn-muted):not(.rh-folder-btn-danger),
+.rh-shell-container.rh-custom-text-color.rh-theme-dark .rh-key-mode-btn.is-active,
+.rh-shell-container.rh-custom-text-color:not(.rh-theme-light) .rh-key-mode-btn.is-active {
+    color: #ffd084 !important;
+    -webkit-text-fill-color: #ffd084 !important;
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-film-placeholder,
+.rh-shell-container.rh-custom-text-color .arch3-film-running-overlay,
+.rh-shell-container.rh-custom-text-color .arch3-film-running-overlay span {
+    color: #ffd084 !important;
+    -webkit-text-fill-color: #ffd084 !important;
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-film-badge.is-ok {
+    color: #6ee7b7 !important;
+    -webkit-text-fill-color: #6ee7b7 !important;
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-film-badge.is-err,
+.rh-shell-container.rh-custom-text-color .arch3-film-badge.is-warning,
+.rh-shell-container.rh-custom-text-color .arch3-film-close {
+    color: #fff !important;
+    -webkit-text-fill-color: #fff !important;
+}
+
+.rh-shell-container.rh-custom-text-color .arch3-film-badge.is-cancelled,
+.rh-shell-container.rh-custom-text-color .arch3-film-badge.is-queued {
+    color: rgba(203, 213, 225, 0.92) !important;
+    -webkit-text-fill-color: rgba(203, 213, 225, 0.92) !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-status-error,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-folder-btn-danger,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-work-node-err-item {
+    color: #b91c1c !important;
+    -webkit-text-fill-color: #b91c1c !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-key-field-badge,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-task-platform-badge,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-folder-btn:not(.rh-folder-btn-muted):not(.rh-folder-btn-danger) {
+    color: #92400e !important;
+    -webkit-text-fill-color: #92400e !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .banana-bento-chip.is-active,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-mini-pill-btn.is-active,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-key-mode-btn.is-active {
+    background: rgba(245, 181, 83, 0.24) !important;
+    border-color: rgba(217, 119, 6, 0.5) !important;
+    color: #92400e !important;
+    -webkit-text-fill-color: #92400e !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .banana-bento-conc-value,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-bento-meta-val,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .arch3-settings-group-title,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .banana-bento-price-tag,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-upload-setting-value,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-personalization-slider-val,
+.rh-shell-container.rh-custom-text-color.rh-theme-light .rh-longedge-mark.active {
+    color: #b45309 !important;
+    -webkit-text-fill-color: #b45309 !important;
+}
+
+.rh-shell-container.rh-theme-light .xlrh-slider,
+.rh-shell-container.rh-theme-light .rh-upload-setting-slider {
+    background: rgba(15, 23, 42, 0.14) !important;
+}
+
+.rh-shell-container.rh-theme-light .rh-toggle-slider {
+    background: rgba(15, 23, 42, 0.2) !important;
+    border-color: rgba(15, 23, 42, 0.14) !important;
+}
+
+.rh-shell-container.rh-custom-text-color.rh-theme-light .collapse-arrow {
+    color: #475569 !important;
+    -webkit-text-fill-color: #475569 !important;
+}

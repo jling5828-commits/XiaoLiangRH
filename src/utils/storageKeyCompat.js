@@ -26,11 +26,3 @@ export function readCompatLocalStorage(key) {
 export function writeCompatLocalStorage(key, value) {
     localStorage.setItem(normalizeStorageKey(key), value);
 }
-
-export function removeCompatLocalStorage(key) {
-    localStorage.removeItem(normalizeStorageKey(key));
-}
-
-export function migrateXlrhStorageKeys() {
-    return 0;
-}

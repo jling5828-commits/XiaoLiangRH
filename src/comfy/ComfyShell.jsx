@@ -13,6 +13,10 @@ import { captureAll, computeRhPlaceContextBoundsSync } from "../components/Image
 import { useSquareSelectionWarning } from "../components/ImageUpload/SquareSelectionWarning.jsx";
 import { CustomSelect } from "../components/CustomSelect.jsx";
 import { TaskPreviewThumb } from "../components/shared/TaskPreviewLightbox.jsx";
+import { Arch3TaskFilmstrip } from "../components/shared/Arch3TaskFilmstrip.jsx";
+import "../components/shared/arch3Layout.css";
+import { taskRunBatchText, taskRunCanTruncate, taskRunElapsedText, taskRunPlatform, taskRunPlatformLabel, taskRunPreviewBase64, taskRunSnapshot, taskRunStatusClass, taskRunSubmitTime, taskRunTitle } from "../components/shared/taskRunDisplay.js";
+import { taskQueueErrorText } from "../components/shared/taskErrorMessage.js";
 import { EditableSliderValue } from "../components/EditableSliderValue.jsx";
 import { RhImagePreviewField } from "../runninghub/ui/RhImagePreviewField.jsx";
 import { RhParamAutoGrowTextarea } from "../runninghub/ui/RhParamAutoGrowTextarea.jsx";
@@ -20,9 +24,14 @@ import {
     SharedInteractionSettingsCard,
     SharedPersonalizationSettingsCard,
 } from "../components/settings/SharedInteractionSettingsCard.jsx";
+import {
+    Arch3SettingsTabs,
+    IconSettingPalette,
+    IconSettingSliders,
+} from "../components/settings/Arch3SettingsTabs.jsx";
 import { normalizeRhImageLongEdgeMax } from "../runninghub/rhImageLongEdge.js";
 import { buildRhUploadEstimate } from "../runninghub/rhUploadEstimate.js";
-import { pruneCompletedRhRuns } from "../runninghub/hooks/xlrhRunQueueRecords.js";
+import { compactPendingUploadsForTaskPreview, pruneCompletedRhRuns } from "../runninghub/hooks/xlrhRunQueueRecords.js";
 import {
     RH_PS_CAPTURE_JPEG_QUALITY,
     RH_PS_CAPTURE_UPLOAD_FORMAT,
@@ -80,6 +89,8 @@ const uxpFs = uxpStorage.localFileSystem;
 
 const COMFY_CLIENT_ID = `xlrh-comfy-${Date.now().toString(36)}`;
 const COMFY_RUN_REPEAT_OPTIONS = [3, 6, 9];
+const COMFY_MAX_BATCH_SIZE = 8;
+const COMFY_MAX_TOTAL_RUNS = 72;
 const XIANGONGYUN_COMFY_IMAGE_URL = "https://www.xiangongyun.com/image/detail/26eefbcd-cc48-4372-b762-5d7140f20cc4?r=2B7Q6T";
 
 function normalizePlaceContext(ctx) {
@@ -99,8 +110,10 @@ function plainComfyBounds(bounds) {
 }
 
 function normalizeComfyDocId(value) {
+    if (value == null || value === "" || typeof value === "boolean") return null;
+    if (typeof value === "string" && !value.trim()) return null;
     const docId = Number(value);
-    return Number.isFinite(docId) ? docId : null;
+    return Number.isFinite(docId) && docId > 0 ? docId : null;
 }
 
 function comfyPlaceContextFromUpload(record) {
@@ -136,6 +149,15 @@ function isComfyLinkedImageInput(name, value) {
     return /images?/i.test(String(name || "")) && Array.isArray(value) && value.length >= 2;
 }
 
+function isComfySaveImageNode(node) {
+    const classType = String(node?.class_type || "").trim();
+    const title = String(node?._meta?.title || "").trim();
+    if (/^SaveImage$/i.test(classType)) return true;
+    if (/^PreviewImage$/i.test(classType)) return false;
+    const text = `${classType} ${title}`;
+    return /(save.*image|image.*save|output.*image|image.*output|export.*image|image.*export|write.*image|image.*write)/i.test(text);
+}
+
 function isComfyOutputLikeNode(node) {
     const text = `${node?.class_type || ""} ${node?._meta?.title || ""}`;
     return /(preview.*image|save.*image|image.*save|output.*image|image.*output)/i.test(text);
@@ -149,16 +171,20 @@ function nextComfyPromptNodeId(prompt) {
 function isolateComfyOutputNames(prompt, suffix) {
     const safeSuffix = comfySafeRunSuffix(suffix);
     if (!safeSuffix) return { prompt, outputSuffix: "", outputNodeIds: [] };
-    const imageLinks = [];
-    for (const node of Object.values(prompt || {})) {
-        const inputs = node.inputs && typeof node.inputs === "object" ? node.inputs : null;
-        if (!inputs) continue;
-        if (isComfyOutputLikeNode(node)) {
+    const collectLinks = (nodes) => {
+        const links = [];
+        for (const node of nodes) {
+            const inputs = node?.inputs && typeof node.inputs === "object" ? node.inputs : null;
+            if (!inputs) continue;
             for (const [name, value] of Object.entries(inputs)) {
-                if (isComfyLinkedImageInput(name, value)) imageLinks.push(value);
+                if (isComfyLinkedImageInput(name, value)) links.push(value);
             }
         }
-    }
+        return links;
+    };
+    const allNodes = Object.values(prompt || {});
+    const saveLinks = collectLinks(allNodes.filter((node) => isComfySaveImageNode(node)));
+    const imageLinks = saveLinks.length > 0 ? saveLinks : collectLinks(allNodes.filter((node) => isComfyOutputLikeNode(node)));
     const seen = new Set();
     const outputNodeIds = [];
     for (const link of imageLinks) {
@@ -432,18 +458,22 @@ function normalizeComfyRepeatCount(value) {
     return COMFY_RUN_REPEAT_OPTIONS.includes(count) ? count : 1;
 }
 
+function normalizeComfyBatchSize(value) {
+    const parsed = Math.trunc(Number(value));
+    if (!Number.isFinite(parsed)) return 1;
+    return Math.max(1, Math.min(COMFY_MAX_BATCH_SIZE, parsed));
+}
+
+function resolveComfyTotalRuns(repeatCount, batchSize) {
+    return Math.min(COMFY_MAX_TOTAL_RUNS, normalizeComfyRepeatCount(repeatCount) * normalizeComfyBatchSize(batchSize));
+}
+
 function clampComfySliderValue(value, row, min, max) {
     const parsed = row.fieldType === "INT" ? parseInt(value, 10) : parseFloat(value);
     if (!Number.isFinite(parsed)) return "";
-    const lower = Number.isFinite(Number(min)) ? Number(min) : parsed;
-    const upper = Number.isFinite(Number(max)) ? Number(max) : parsed;
+    const lower = min !== "" && min != null && Number.isFinite(Number(min)) ? Number(min) : parsed;
+    const upper = max !== "" && max != null && Number.isFinite(Number(max)) ? Number(max) : parsed;
     return Math.max(lower, Math.min(upper, parsed));
-}
-
-function comfyBatchProgressText(run) {
-    const total = Number(run?.batchImageTotal || run?.batchTotal || 0);
-    if (total <= 1) return "";
-    return `返回 ${Number(run?.batchDone || 0)} 张/共 ${total} 张`;
 }
 
 function runStatusText(run) {
@@ -451,6 +481,7 @@ function runStatusText(run) {
     if (run.status === "running") return run.stageText || "运行中";
     if (run.status === "success") return run.placeStatus === "pending" ? "已完成 · 待返回" : "已完成";
     if (run.status === "cancelled") return "已取消";
+    if (run.status === "warning") return "待确认";
     return "失败";
 }
 
@@ -487,6 +518,30 @@ const IconHelp = () => (
 const PlayIcon = () => (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <polygon points="5 3 19 12 5 21 5 3" />
+    </svg>
+);
+
+const IconComfyCamera = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+        <circle cx="12" cy="13" r="4" />
+    </svg>
+);
+
+const IconComfySliders = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+        <line x1="4" y1="7" x2="20" y2="7" />
+        <circle cx="9" cy="7" r="2" fill="currentColor" />
+        <line x1="4" y1="17" x2="20" y2="17" />
+        <circle cx="15" cy="17" r="2" fill="currentColor" />
+    </svg>
+);
+
+const IconComfyLayers = () => (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <polygon points="12 2 2 7 12 12 22 7 12 2" />
+        <polyline points="2 17 12 22 22 17" />
+        <polyline points="2 12 12 17 22 12" />
     </svg>
 );
 
@@ -568,6 +623,7 @@ function ComfyWorkflowSelect({ workflows, value, onChange, disabled }) {
     return (
         <div className={`comfy-workflow-select ${disabled ? "is-disabled" : ""}`}>
             <CustomSelect
+                controlClassName="comfy-workflow-select-box"
                 label=""
                 value={value || ""}
                 compareValue={value || ""}
@@ -617,14 +673,16 @@ function ComfyUrlInput({ value, onChange }) {
 
 function ComfyParamRow({ row, value, onChange }) {
     const name = row.description || row.fieldName;
-    const numberValue = value === "" || value == null ? row.fieldValue || 0 : value;
+    const rawNumberValue = value === "" || value == null ? row.fieldValue : value;
+    const parsedNumber = rawNumberValue === "" || rawNumberValue == null ? NaN : Number(rawNumberValue);
+    const numberValue = Number.isFinite(parsedNumber) ? parsedNumber : 0;
     const numberStep = row.step ?? (row.fieldType === "INT" ? 1 : 0.01);
-    const numberMin = row.min ?? 0;
-    const numberMax = row.max ?? 100;
+    const numberMin = row.min != null ? row.min : Math.min(0, numberValue, row.max != null ? row.max : 0);
+    const numberMax = row.max != null ? row.max : Math.max(numberMin, 100, numberValue, Math.abs(numberValue) * 2 || 100);
     if (row.fieldType === "BOOLEAN") {
         return (
             <div className="rh-param-row rh-param-row--numeric">
-                <div className="rh-param-label-col"><span className="rh-param-name">{name}</span></div>
+                <div className="rh-param-label-col"><span className="rh-param-name" title={name}>{name}</span></div>
                 <label className="rh-toggle comfy-param-toggle">
                     <input type="checkbox" checked={value === true || value === "true"} onChange={(e) => onChange(e.target.checked)} />
                     <span className="rh-toggle-slider" />
@@ -635,7 +693,7 @@ function ComfyParamRow({ row, value, onChange }) {
     if (row.fieldType === "LIST") {
         return (
             <div className="rh-param-row rh-param-row--list">
-                <div className="rh-param-label-col"><span className="rh-param-name">{name}</span></div>
+                <div className="rh-param-label-col"><span className="rh-param-name" title={name}>{name}</span></div>
                 <div className="rh-param-control-col rh-param-control-col--list">
                     <CustomSelect
                         label=" "
@@ -653,7 +711,7 @@ function ComfyParamRow({ row, value, onChange }) {
     if (row.fieldType === "INT" || row.fieldType === "FLOAT") {
         return (
             <div className="rh-param-row rh-param-row--numeric rh-param-row--slider">
-                <div className="rh-param-label-col"><span className="rh-param-name">{name}</span></div>
+                <div className="rh-param-label-col"><span className="rh-param-name" title={name}>{name}</span></div>
                 <div className="rh-param-control-col rh-param-control-col--slider">
                     <div className="rh-param-slider-wrapper comfy-param-slider-wrapper">
                         <input
@@ -667,7 +725,7 @@ function ComfyParamRow({ row, value, onChange }) {
                         />
                         <EditableSliderValue
                             value={numberValue}
-                            parseValue={(next) => clampComfySliderValue(next, row, numberMin, numberMax)}
+                            parseValue={(next) => clampComfySliderValue(next, row, row.min, row.max)}
                             onCommit={onChange}
                         />
                     </div>
@@ -690,63 +748,112 @@ function ComfyHome({ state, actions }) {
     const running = state.runs.some((run) => run.status === "running");
     const progress = latest?.status === "running" ? Number(latest.progress || 0) : 0;
     const lowerStatusText = latest || state.connectError ? statusText : (state.workflowMessage || statusText);
+    const primaryImageRow = state.imageRows[0] || null;
+    const extraImageRows = state.imageRows.slice(1);
+    const batchSize = normalizeComfyBatchSize(state.batchSize);
     return (
-        <div className="rh-work comfy-work">
-            <div className="rh-work-toolbar comfy-toolbar">
-                <ComfyWorkflowSelect workflows={state.workflowList} value={state.selectedWorkflowId} onChange={actions.selectWorkflow} disabled={!connected} />
-                <ComfyUrlInput value={state.comfyBaseUrl} onChange={actions.setComfyBaseUrl} />
-                <button type="button" className="rh-work-btn-primary comfy-connect-btn" onClick={actions.connect} disabled={state.connecting}>
-                    {state.connecting ? "链接中" : "链接"}
-                </button>
-            </div>
-            <div className="rh-run-section">
-                <div className="comfy-run-wrap">
-                    <button className={`rh-run-btn ${state.submitting ? "running" : ""}`} disabled={!connected || !state.workflowDetail || state.submitting} onClick={() => actions.run(1)}>
-                        {state.submitting ? <span className="rh-run-btn-spinner" /> : <PlayIcon />}
-                        {state.submitting ? "提交中..." : "开始运行"}
-                    </button>
-                    <div className="comfy-run-multipliers" aria-label="重复提交次数">
-                        {COMFY_RUN_REPEAT_OPTIONS.map((count) => (
-                            <button key={count} type="button" className="comfy-run-multiplier-btn" disabled={!connected || !state.workflowDetail || state.submitting} onClick={() => actions.run(count)}>
-                                ×{count}
+        <div className="rh-work comfy-work arch3-workbench">
+            <div className="arch3-bento-grid">
+                <div className="arch3-bento-tile arch3-bento-capture">
+                    <div className="arch3-bento-head">
+                        <span className="arch3-bento-label"><IconComfyCamera /><span>主图输入</span></span>
+                        {state.imageRows.length > 0 && <span className="arch3-bento-count-tag">{state.imageRows.length} 槽</span>}
+                    </div>
+                    <div className="arch3-bento-capture-body">
+                        {primaryImageRow ? (
+                            <RhImagePreviewField
+                                label={primaryImageRow.label ? `图1 · ${primaryImageRow.label}` : "图1"}
+                                pending={state.pendingUploads[primaryImageRow.key]}
+                                busy={state.capturingImageKey === primaryImageRow.key}
+                                onCapture={() => actions.captureImage(primaryImageRow, 0)}
+                                onClear={() => actions.clearImage(primaryImageRow)}
+                                minPreviewHeight={116}
+                            />
+                        ) : (
+                            <div className="arch3-bento-empty-capture">
+                                {connected ? "当前工作流暂无图片输入" : "连接后加载图像节点"}
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                <div className="arch3-bento-right">
+                    <div className="arch3-bento-tile arch3-bento-spec">
+                        <ComfyWorkflowSelect workflows={state.workflowList} value={state.selectedWorkflowId} onChange={actions.selectWorkflow} disabled={!connected} />
+                        <div className="arch3-bento-url-row">
+                            <ComfyUrlInput value={state.comfyBaseUrl} onChange={actions.setComfyBaseUrl} />
+                            <button type="button" className="rh-work-btn-primary comfy-connect-btn" onClick={actions.connect} disabled={state.connecting}>
+                                {state.connecting ? "连接中" : "连接"}
                             </button>
+                        </div>
+                        <div className="arch3-bento-meta-row">
+                            <span>工作流 {state.workflowList.length} 个</span>
+                            <span className="arch3-bento-meta-val">{state.paramRows.length} 参数</span>
+                        </div>
+                    </div>
+
+                    <div className="arch3-bento-tile arch3-bento-action">
+                        <div className="arch3-batch-row">
+                            <span className="arch3-bento-meta-row">单批张数 <strong className="arch3-bento-meta-val" style={{ marginLeft: 4 }}>×{batchSize}</strong></span>
+                            <div className="arch3-batch-stepper">
+                                <button type="button" disabled={batchSize <= 1} onClick={() => actions.setBatchSize(Math.max(1, batchSize - 1))} title="减少张数">−</button>
+                                <button type="button" disabled={batchSize >= COMFY_MAX_BATCH_SIZE} onClick={() => actions.setBatchSize(Math.min(COMFY_MAX_BATCH_SIZE, batchSize + 1))} title="增加张数">+</button>
+                            </div>
+                        </div>
+                        <button
+                            className={`rh-run-btn arch3-bento-run-btn ${state.submitting ? "running" : ""}`}
+                            disabled={!connected || !state.workflowDetail || state.submitting}
+                            onClick={() => actions.run(1)}
+                        >
+                            {state.submitting ? <span className="rh-run-btn-spinner" /> : <PlayIcon />}
+                            {state.submitting ? "提交中..." : "立即运行"}
+                        </button>
+                        <div className="arch3-repeat-row" aria-label="并发提交次数">
+                            {COMFY_RUN_REPEAT_OPTIONS.map((count) => (
+                                <button
+                                    key={count}
+                                    type="button"
+                                    className="arch3-repeat-chip"
+                                    disabled={!connected || !state.workflowDetail || state.submitting}
+                                    onClick={() => actions.run(count)}
+                                >
+                                    连跑 ×{count}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div className="arch3-status-strip">
+                <div className="arch3-status-line" title={lowerStatusText}>
+                    <span>{lowerStatusText}</span>
+                    <span className="arch3-bento-meta-val">{connected ? "Comfy 在线" : "待连接"}</span>
+                </div>
+                <div className="rh-progress-bar"><div className="rh-progress-fill" style={{ width: `${running ? progress : 0}%` }} /></div>
+            </div>
+
+            {extraImageRows.length > 0 && (
+                <div className="arch3-multiref-card">
+                    <div className="arch3-multiref-grid">
+                        {extraImageRows.map((row, index) => (
+                            <RhImagePreviewField
+                                key={row.key}
+                                label={row.label ? `图${index + 2} · ${row.label}` : `图${index + 2}`}
+                                pending={state.pendingUploads[row.key]}
+                                busy={state.capturingImageKey === row.key}
+                                onCapture={() => actions.captureImage(row, index + 1)}
+                                onClear={() => actions.clearImage(row)}
+                                minPreviewHeight={68}
+                            />
                         ))}
                     </div>
                 </div>
-                <div className="rh-upload-status-bar">
-                    <div className="rh-status-text">{lowerStatusText}</div>
-                    <div className="rh-progress-bar"><div className="rh-progress-fill" style={{ width: `${running ? progress : 0}%` }} /></div>
-                </div>
-            </div>
+            )}
 
             <div className="rh-work-cards">
-                <ComfyCaptureCard imageRows={state.imageRows} pendingUploads={state.pendingUploads} capturingImageKey={state.capturingImageKey} onCapture={actions.captureImage} onClear={actions.clearImage} />
                 <ComfyParamCard paramRows={state.paramRows} fieldValues={state.fieldValues} setField={actions.setField} />
-                <ComfyQueueCard runs={state.queueRuns} onDismiss={actions.dismissQueueRun} onRetryPlace={actions.retryQueuePlace} />
-            </div>
-        </div>
-    );
-}
-
-function ComfyCaptureCard({ imageRows, pendingUploads, capturingImageKey, onCapture, onClear }) {
-    const [open, setOpen] = useState(true);
-    return (
-        <div className={`xlrh-card rh-capture-card ${!open ? "is-collapsed" : ""}`}>
-            <div className="card-header" onClick={() => setOpen((v) => !v)}>
-                <span className="header-title"><span className="title-icon">📸</span>捕获图像</span>
-                <div className={`collapse-arrow ${open ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
-            </div>
-            <div className={`card-content ${!open ? "collapsed" : ""}`}>
-                {imageRows.length === 0 ? <p className="rh-field-empty">当前工作流暂无图片输入</p> : imageRows.map((row, index) => (
-                    <RhImagePreviewField
-                        key={row.key}
-                        label={row.label ? `图${index + 1} · ${row.label}` : `图${index + 1}`}
-                        pending={pendingUploads[row.key]}
-                        busy={capturingImageKey === row.key}
-                        onCapture={() => onCapture(row, index)}
-                        onClear={() => onClear(row)}
-                    />
-                ))}
+                <ComfyQueueCard runs={state.queueRuns} onDismiss={actions.dismissQueueRun} onRetryPlace={actions.retryQueuePlace} onTruncate={actions.truncateQueueRun} />
             </div>
         </div>
     );
@@ -757,7 +864,7 @@ function ComfyParamCard({ paramRows, fieldValues, setField }) {
     return (
         <div className={`xlrh-card rh-param-card ${!open ? "is-collapsed" : ""}`}>
             <div className="card-header" onClick={() => setOpen((v) => !v)}>
-                <span className="header-title"><span className="title-icon">⚙️</span>参数设置</span>
+                <span className="header-title"><span className="title-icon"><IconComfySliders /></span><span>参数设置 {paramRows.length ? `(${paramRows.length})` : ""}</span></span>
                 <div className={`collapse-arrow ${open ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
             </div>
             <div className={`card-content ${!open ? "collapsed" : ""}`}>
@@ -792,62 +899,83 @@ async function copyTextToClipboard(text) {
     if (!ok) throw new Error("copy failed");
 }
 
-function ComfyQueueCard({ runs, onDismiss, onRetryPlace }) {
+function ComfyQueueCard({ runs, onDismiss, onRetryPlace, onTruncate }) {
     const [open, setOpen] = useState(true);
+    const [showDetailList, setShowDetailList] = useState(true);
     const [copyState, setCopyState] = useState({ id: "", status: "" });
     return (
         <div className={`xlrh-card rh-queue-card ${!open ? "is-collapsed" : ""}`}>
             <div className="card-header" onClick={() => setOpen((v) => !v)}>
-                <span className="header-title"><span className="title-icon">📋</span>任务队列 {runs.length > 0 ? `(${runs.length})` : ""}</span>
+                <span className="header-title"><span className="title-icon"><IconComfyLayers /></span><span>实时胶片流与队列 {runs.length > 0 ? `(${runs.length})` : ""}</span></span>
+                {runs.length > 0 && (
+                    <button
+                        type="button"
+                        className="arch3-detail-toggle"
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            setOpen(true);
+                            setShowDetailList((v) => !v);
+                        }}
+                    >
+                        {showDetailList ? "收起明细" : "展开明细"}
+                    </button>
+                )}
                 <div className={`collapse-arrow ${open ? "expanded" : "collapsed"}`}><span className="arrow-icon" /></div>
             </div>
             <div className={`card-content ${!open ? "collapsed" : ""}`}>
-                <div className="rh-task-queue">
-                    {runs.length === 0 ? <div className="rh-task-empty">暂无任务</div> : runs.map((run) => {
-                        const platform = run.platform === "runninghub" ? "runninghub" : run.platform === "forge" ? "forge" : run.platform === "banana" ? "banana" : "comfy";
+                <Arch3TaskFilmstrip
+                    runs={runs}
+                    defaultPlatform="comfy"
+                    onRetryPlace={(_, id) => onRetryPlace(id)}
+                    onDismiss={(_, id) => onDismiss(id)}
+                />
+                <div className={`rh-task-queue ${runs.length > 0 && !showDetailList ? "is-hidden" : ""}`}>
+                    {runs.length === 0 ? <div className="rh-task-empty">暂无任务 · 点击上方「立即运行」开始执行</div> : runs.map((run) => {
+                        const platform = taskRunPlatform(run, "comfy");
                         const isRhRun = platform === "runninghub";
-                        const isForgeRun = platform === "forge";
-                        const isBananaRun = platform === "banana";
-                        const platformLabel = isRhRun ? "RunningHub" : isForgeRun ? "Forge UI" : isBananaRun ? "Banana" : "Comfy UI";
-                        const snap = run.snapshot && typeof run.snapshot === "object" ? run.snapshot : null;
-                        const uploadsForPreview = isRhRun ? snap?.pendingUploads : run.pendingUploads;
-                        const previewBase64 = Object.values(uploadsForPreview || {}).find((u) => u?.previewBase64)?.previewBase64;
-                        const taskName = isRhRun ? (snap?.appMetaName || run.presetName || "RunningHub") : isForgeRun ? (run.presetName || "Forge UI") : isBananaRun ? (`${run.provider || "Banana"} · ${run.model || "Banana"}`) : (run.workflowName || "Comfy UI");
-                        const submitTime = new Date(run.startTime);
-                        const timeStr = `${submitTime.getHours().toString().padStart(2, "0")}:${submitTime.getMinutes().toString().padStart(2, "0")}`;
-                        const elapsed = run.elapsedSec || 0;
-                        const elapsedStr = elapsed < 60 ? `${elapsed.toFixed(1)}秒` : `${Math.floor(elapsed / 60)}分${Math.round(elapsed % 60)}秒`;
-                        const statusClass = run.status === "running" ? "running" : run.status === "success" ? "success" : run.status === "cancelled" ? "warning" : "error";
-                        const hasPendingPlace = run.placeStatus === "pending";
+                        const platformLabel = taskRunPlatformLabel(platform);
+                        const snap = taskRunSnapshot(run);
+                        const previewBase64 = taskRunPreviewBase64(run, platform);
+                        const taskName = taskRunTitle(run, platform);
+                        const timeStr = taskRunSubmitTime(run);
+                        const elapsedStr = taskRunElapsedText(run);
+                        const statusClass = taskRunStatusClass(run, { cancelledClass: "warning" });
+                        const hasPendingPlace = run.status !== "running" && run.placeStatus === "pending";
+                        const canTruncate = taskRunCanTruncate(run, platform);
+                        const truncateReady = Number(run.readyImageCount || 0) > 0;
                         const uploadEstimate = run.uploadEstimate || snap?.uploadEstimate || "";
                         const errorList = Array.isArray(run.resultDetail?.errors) ? run.resultDetail.errors : [];
                         const detailLine = (run.status === "error" || run.status === "warning") ? String(errorList[0] || run.resultDetail?.message || run.message || "").trim() : "";
                         const statusText = run.status === "running" ? "运行中" : runStatusText(run);
-                        const stageLine = detailLine || (run.stageText && run.stageText !== statusText ? run.stageText : "");
-                        const batchLine = !isRhRun ? comfyBatchProgressText(run) : "";
-                        const canCopyError = !isRhRun && (run.status === "error" || run.status === "warning") && stageLine;
+                        const rawStageLine = detailLine || (run.stageText && run.stageText !== statusText ? String(run.stageText).trim() : "");
+                        const stageLine = run.status === "error" || run.status === "warning"
+                            ? taskQueueErrorText(rawStageLine)
+                            : rawStageLine;
+                        const batchLine = !isRhRun ? taskRunBatchText(run) : "";
+                        const canCopyError = !isRhRun && (run.status === "error" || run.status === "warning") && rawStageLine;
                         const copyLabel = copyState.id === run.id && copyState.status ? copyState.status : "复制";
                         const handleCopyError = async (event) => {
                             event.stopPropagation();
                             try {
-                                await copyTextToClipboard(stageLine);
-                                setCopyState({ id: run.id, status: "已" });
+                                await copyTextToClipboard(rawStageLine);
+                                setCopyState({ id: run.id, status: "已复制" });
                             } catch (_) {
                                 setCopyState({ id: run.id, status: "失败" });
                             }
                             setTimeout(() => setCopyState((current) => current.id === run.id ? { id: "", status: "" } : current), 1200);
                         };
                         return (
-                            <div key={run.id} className="rh-task-item">
+                            <div key={run.id} className={`rh-task-item is-${statusClass}`}>
                                 <TaskPreviewThumb src={previewBase64} title="查看任务大图" />
                                 <div className="rh-task-status-wrapper"><div className={`rh-task-status ${statusClass}`} /></div>
                                 <div className="rh-task-info">
                                     <div className="rh-task-name">{taskName}</div>
                                     <div className="rh-task-meta"><span className={`rh-task-platform-badge rh-task-platform-badge--${platform}`}>{platformLabel}</span><span className="rh-task-time">{timeStr} 提交</span><span className="rh-task-duration">{elapsedStr}</span></div>
-                                    <div className="rh-task-progress">{statusText}{batchLine && <span className="rh-task-stage" title={batchLine}>{batchLine}</span>}{stageLine && <span className="rh-task-stage" title={stageLine}>{stageLine}</span>}{uploadEstimate && <span className="rh-task-upload-estimate" title={uploadEstimate}>上传 {uploadEstimate}</span>}</div>
+                                    <div className="rh-task-progress">{statusText}{batchLine && <span className="rh-task-stage" title={batchLine}>{batchLine}</span>}{stageLine && <span className="rh-task-stage" title={rawStageLine || stageLine}>{stageLine}</span>}{uploadEstimate && <span className="rh-task-upload-estimate" title={uploadEstimate}>上传 {uploadEstimate}</span>}</div>
                                 </div>
                                 <div className="rh-task-actions">
-                                    {canCopyError && <button className="rh-task-copy" onClick={handleCopyError} title={stageLine}>{copyLabel}</button>}
+                                    {canTruncate && <button className="rh-task-truncate" disabled={!truncateReady} onClick={(e) => { e.stopPropagation(); onTruncate(platform, run.id); }} title={truncateReady ? `提前截断并回传当前 ${run.readyImageCount} 张图片` : "等待首张图片完成"}>截断回图</button>}
+                                    {canCopyError && <button className="rh-task-copy" onClick={handleCopyError} title={rawStageLine}>{copyLabel}</button>}
                                     {hasPendingPlace && <button className="rh-task-retry" onClick={(e) => { e.stopPropagation(); onRetryPlace(run.id); }} title="贴回图片">↻</button>}
                                     <button className="rh-task-close" onClick={(e) => { e.stopPropagation(); onDismiss(run.id); }} title="关闭任务">×</button>
                                 </div>
@@ -860,7 +988,7 @@ function ComfyQueueCard({ runs, onDismiss, onRetryPlace }) {
     );
 }
 
-export function ComfySettings({ props, workbenchId = RESULT_WORKBENCH_COMFY }) {
+export function ComfySettings({ props, workbenchId = RESULT_WORKBENCH_COMFY, extraTabs = [] }) {
     const {
         pushStatus,
         rhAutoReturnEnabled,
@@ -902,51 +1030,70 @@ export function ComfySettings({ props, workbenchId = RESULT_WORKBENCH_COMFY }) {
         onRefreshSoundFiles,
     } = props;
 
+    const tabs = [
+        ...(Array.isArray(extraTabs) ? extraTabs : []),
+        {
+            id: "interaction",
+            label: "交互缓存",
+            icon: <IconSettingSliders />,
+            content: (
+                <SharedInteractionSettingsCard
+                    pushStatus={pushStatus}
+                    workbenchId={workbenchId}
+                    rhAutoReturnEnabled={rhAutoReturnEnabled}
+                    setRhAutoReturnEnabled={setRhAutoReturnEnabled}
+                    concurrentReturnGroupEnabled={concurrentReturnGroupEnabled}
+                    setConcurrentReturnGroupEnabled={setConcurrentReturnGroupEnabled}
+                    uploadLongEdgeMax={uploadLongEdgeMax}
+                    setUploadLongEdgeMax={setUploadLongEdgeMax}
+                    uploadImageFormat={uploadImageFormat}
+                    setUploadImageFormat={setUploadImageFormat}
+                    soundMuted={soundMuted}
+                    setSoundMuted={setSoundMuted}
+                    soundFileOptions={soundFileOptions}
+                    successSoundFile={successSoundFile}
+                    setSuccessSoundFile={setSuccessSoundFile}
+                    failSoundFile={failSoundFile}
+                    setFailSoundFile={setFailSoundFile}
+                    onOpenSoundFolder={onOpenSoundFolder}
+                    onRefreshSoundFiles={onRefreshSoundFiles}
+                />
+            ),
+        },
+        {
+            id: "personalization",
+            label: "外观个性",
+            icon: <IconSettingPalette />,
+            content: (
+                <SharedPersonalizationSettingsCard
+                    themeMode={themeMode}
+                    setThemeMode={setThemeMode}
+                    themeColorStart={themeColorStart}
+                    setThemeColorStart={setThemeColorStart}
+                    themeColorEnd={themeColorEnd}
+                    setThemeColorEnd={setThemeColorEnd}
+                    opacity={opacity}
+                    setOpacity={setOpacity}
+                    blur={blur}
+                    setBlur={setBlur}
+                    customBgEnabled={customBgEnabled}
+                    setCustomBgEnabled={setCustomBgEnabled}
+                    customBgImage={customBgImage}
+                    setCustomBgImage={setCustomBgImage}
+                    customBgOpacity={customBgOpacity}
+                    setCustomBgOpacity={setCustomBgOpacity}
+                    customBgBlur={customBgBlur}
+                    setCustomBgBlur={setCustomBgBlur}
+                    textColor={textColor}
+                    setTextColor={setTextColor}
+                />
+            ),
+        },
+    ];
+
     return (
         <div className="rh-settings-wrap settings-container comfy-settings-wrap">
-            <SharedInteractionSettingsCard
-                pushStatus={pushStatus}
-                workbenchId={workbenchId}
-                rhAutoReturnEnabled={rhAutoReturnEnabled}
-                setRhAutoReturnEnabled={setRhAutoReturnEnabled}
-                concurrentReturnGroupEnabled={concurrentReturnGroupEnabled}
-                setConcurrentReturnGroupEnabled={setConcurrentReturnGroupEnabled}
-                uploadLongEdgeMax={uploadLongEdgeMax}
-                setUploadLongEdgeMax={setUploadLongEdgeMax}
-                uploadImageFormat={uploadImageFormat}
-                setUploadImageFormat={setUploadImageFormat}
-                soundMuted={soundMuted}
-                setSoundMuted={setSoundMuted}
-                soundFileOptions={soundFileOptions}
-                successSoundFile={successSoundFile}
-                setSuccessSoundFile={setSuccessSoundFile}
-                failSoundFile={failSoundFile}
-                setFailSoundFile={setFailSoundFile}
-                onOpenSoundFolder={onOpenSoundFolder}
-                onRefreshSoundFiles={onRefreshSoundFiles}
-            />
-            <SharedPersonalizationSettingsCard
-                themeMode={themeMode}
-                setThemeMode={setThemeMode}
-                themeColorStart={themeColorStart}
-                setThemeColorStart={setThemeColorStart}
-                themeColorEnd={themeColorEnd}
-                setThemeColorEnd={setThemeColorEnd}
-                opacity={opacity}
-                setOpacity={setOpacity}
-                blur={blur}
-                setBlur={setBlur}
-                customBgEnabled={customBgEnabled}
-                setCustomBgEnabled={setCustomBgEnabled}
-                customBgImage={customBgImage}
-                setCustomBgImage={setCustomBgImage}
-                customBgOpacity={customBgOpacity}
-                setCustomBgOpacity={setCustomBgOpacity}
-                customBgBlur={customBgBlur}
-                setCustomBgBlur={setCustomBgBlur}
-                textColor={textColor}
-                setTextColor={setTextColor}
-            />
+            <Arch3SettingsTabs tabs={tabs} />
         </div>
     );
 }
@@ -959,6 +1106,7 @@ export function ComfyShell({
     sharedTaskRuns,
     onDismissSharedRun,
     onRetrySharedPlace,
+    onTruncateSharedRun,
     onRegisterTaskActions,
 }) {
     const { pushStatus } = sharedSettings;
@@ -974,7 +1122,12 @@ export function ComfyShell({
     const [workflowDetail, setWorkflowDetail] = useState(null);
     const [workflowMessage, setWorkflowMessage] = useState("");
     const [fieldValues, setFieldValues] = usePersistedState("comfy_field_values", {});
-    const [pendingUploads, setPendingUploads] = usePersistedState("comfy_pending_uploads", {});
+    const [batchSizeRaw, setBatchSizeRaw] = usePersistedState("comfy_batch_size", 1);
+    const batchSize = normalizeComfyBatchSize(batchSizeRaw);
+    const setBatchSize = useCallback((value) => {
+        setBatchSizeRaw((current) => normalizeComfyBatchSize(typeof value === "function" ? value(normalizeComfyBatchSize(current)) : value));
+    }, [setBatchSizeRaw]);
+    const [pendingUploads, setPendingUploads] = useState({});
     const [capturingImageKey, setCapturingImageKey] = useState("");
     const [runs, setRuns] = useState([]);
     const [submitting, setSubmitting] = useState(false);
@@ -983,6 +1136,7 @@ export function ComfyShell({
     const runAbortRefs = useRef({});
     const runCancelRefs = useRef({});
     const runReleaseRefs = useRef({});
+    const cancelledPromptIdsRef = useRef(new Set());
     const autoPlaceQueueRef = useRef(Promise.resolve());
     const workflowLoadSeqRef = useRef(0);
     const selectedWorkflowIdRef = useRef(selectedWorkflowId || "");
@@ -1004,22 +1158,38 @@ export function ComfyShell({
         setRuns((prev) => prev.map((run) => (run.id === runId ? { ...run, ...patch } : run)));
     }, []);
 
+    const cancelComfyPromptOnce = useCallback((targetBaseUrl, promptId) => {
+        const id = String(promptId || "").trim();
+        const dedupeKey = `${String(targetBaseUrl || "").trim()}::${id}`;
+        if (!id || cancelledPromptIdsRef.current.has(dedupeKey)) return;
+        cancelledPromptIdsRef.current.add(dedupeKey);
+        if (cancelledPromptIdsRef.current.size > 500) {
+            const first = cancelledPromptIdsRef.current.values().next().value;
+            if (first !== undefined) cancelledPromptIdsRef.current.delete(first);
+        }
+        cancelComfyPrompt(targetBaseUrl, id).catch(() => {});
+    }, []);
+
     useEffect(() => {
         pendingUploadsRef.current = pendingUploads || {};
     }, [pendingUploads]);
 
     useEffect(() => {
+        if (activeProduct === "comfy") setCurrentPage("home");
+    }, [activeProduct]);
+
+    useEffect(() => {
         if (!hasRunningRuns) return undefined;
         const timer = setInterval(() => {
             setRuns((prev) => prev.map((run) => run.status === "running" ? { ...run, elapsedSec: elapsedSeconds(run.startTime) } : run));
-        }, 150);
+        }, 500);
         return () => clearInterval(timer);
     }, [hasRunningRuns]);
 
     useEffect(() => {
         const prune = () => setRuns((prev) => pruneCompletedRhRuns(prev));
         prune();
-        const timer = setInterval(prune, 1000);
+        const timer = setInterval(prune, 15000);
         return () => clearInterval(timer);
     }, []);
 
@@ -1066,13 +1236,13 @@ export function ComfyShell({
             setWorkflowDetail(null);
             setFieldValues({});
             setWorkflowMessage("正在读取工作流...");
-            const raw = await fetchComfyWorkflowJson(comfyBaseUrl, item.path);
+            const raw = await fetchComfyWorkflowJson(comfyBaseUrl, item.path, item.userId);
             if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== itemId) return;
             let detail;
             try {
                 const nextObjectInfo = await ensureWorkflowObjectInfo(raw, objectInfoRef.current || objectInfo);
                 if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== itemId) return;
-                detail = buildWorkflowDetail(raw, item, fieldValues, nextObjectInfo);
+                detail = buildWorkflowDetail(raw, item, {}, nextObjectInfo);
             } catch (error) {
                 if (!isComfyWorkflowParseRetryable(error)) throw error;
                 setWorkflowMessage("正在读取 Comfy 节点...");
@@ -1083,7 +1253,7 @@ export function ComfyShell({
                 if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== itemId) return;
                 objectInfoRef.current = freshObjectInfo || null;
                 setObjectInfo(objectInfoRef.current);
-                detail = buildWorkflowDetail(raw, item, fieldValues, objectInfoRef.current);
+                detail = buildWorkflowDetail(raw, item, {}, objectInfoRef.current);
             }
             loadingWorkflowIdRef.current = "";
             setWorkflowDetail(detail);
@@ -1098,7 +1268,7 @@ export function ComfyShell({
             setWorkflowMessage(msg);
             pushStatus(`读取工作流失败：${msg}`, 6000);
         }
-    }, [buildWorkflowDetail, comfyBaseUrl, ensureWorkflowObjectInfo, fieldValues, objectInfo, pushStatus, setFieldValues]);
+    }, [buildWorkflowDetail, comfyBaseUrl, ensureWorkflowObjectInfo, objectInfo, pushStatus, setFieldValues]);
 
     const refreshCloudData = useCallback(async (baseUrlOverride) => {
         const targetBaseUrl = baseUrlOverride || comfyBaseUrl;
@@ -1113,7 +1283,7 @@ export function ComfyShell({
             const workflows = res.workflows || [];
             setServerWorkflows(workflows);
             const nodeLine = nodeCount > 0 ? ` · 云端节点 ${nodeCount} 个` : "";
-            setWorkflowMessage(res.ok ? `服务器工作流 ${workflows.length} 个${nodeLine}` : `未读取到服务器工作流${nodeLine}`);
+            setWorkflowMessage(res.ok ? `服务器工作流 ${workflows.length} 个${nodeLine}` : (res.message || `未读取到服务器工作流${nodeLine}`));
             if (!res.ok && res.message) pushStatus(`工作流列表读取失败：${res.message}`, 5000);
             return { objectInfo: nextObjectInfo, workflows };
         } catch (error) {
@@ -1124,22 +1294,28 @@ export function ComfyShell({
     }, [comfyBaseUrl, pushStatus]);
 
     const refreshCloudDataAndDefaults = useCallback(async () => {
+        const loadSeq = ++workflowLoadSeqRef.current;
+        const targetId = selectedWorkflowId;
         const cloud = await refreshCloudData();
+        if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== targetId) return;
         const baseUrl = normalizeComfyBaseUrl(comfyBaseUrl);
-        if (!baseUrl || !selectedWorkflowId) return;
+        if (!baseUrl || !targetId) return;
         const workflows = cloud?.workflows?.length ? cloud.workflows : workflowList;
-        const item = workflows.find((w) => w.id === selectedWorkflowId) || workflowDetail;
+        const item = workflows.find((w) => w.id === targetId) || workflowDetail;
         if (!item?.path) return;
         try {
             setWorkflowMessage("正在刷新工作流默认参数...");
-            const raw = await fetchComfyWorkflowJson(baseUrl, item.path);
+            const raw = await fetchComfyWorkflowJson(baseUrl, item.path, item.userId);
+            if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== targetId) return;
             const nextObjectInfo = await ensureWorkflowObjectInfo(raw, cloud?.objectInfo ?? objectInfoRef.current ?? objectInfo);
+            if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== targetId) return;
             const detail = buildWorkflowDetail(raw, item, {}, nextObjectInfo);
             setWorkflowDetail(detail);
             setFieldValues(initialComfyFieldValues(detail.paramRows));
             setWorkflowMessage(`已刷新默认参数：${detail.name}`);
             pushStatus(`已刷新默认参数：${detail.name}`, 3000);
         } catch (error) {
+            if (loadSeq !== workflowLoadSeqRef.current || selectedWorkflowIdRef.current !== targetId) return;
             const msg = error?.message || String(error);
             setWorkflowMessage(msg);
             pushStatus(`刷新默认参数失败：${msg}`, 6000);
@@ -1275,7 +1451,7 @@ export function ComfyShell({
 
     const run = useCallback(async (repeatCount = 1) => {
         if (submittingRef.current) return;
-        const repeats = normalizeComfyRepeatCount(repeatCount);
+        const repeats = resolveComfyTotalRuns(repeatCount, batchSize);
         const baseUrl = normalizeComfyBaseUrl(comfyBaseUrl);
         if (!comfyConnected || !baseUrl) return pushStatus("请先连接 Comfy UI", 4000);
         if (!workflowDetail?.prompt) return pushStatus("请先选择工作流", 4000);
@@ -1284,7 +1460,8 @@ export function ComfyShell({
         if (!runWorkflowId) return pushStatus("工作流正在加载，请稍后再运行", 4000);
         const runFieldValues = { ...fieldValues };
         const runObjectInfo = objectInfo;
-        const runDetail = workflowDetail?.raw ? buildWorkflowDetail(workflowDetail.raw, workflowDetail, runFieldValues) : workflowDetail;
+        // Use the already-rendered detail so capture keys cannot change between load and submit.
+        const runDetail = workflowDetail;
         if (String(runDetail?.id || "") !== String(runWorkflowId)) return pushStatus("工作流正在加载，请稍后再运行", 4000);
         const runImageRows = runDetail?.imageRows || imageRows;
         const runParamRows = runDetail?.paramRows || paramRows;
@@ -1329,7 +1506,7 @@ export function ComfyShell({
             return pushStatus(error?.message || String(error), 6000);
         }
         const initialUploadEstimate = buildComfyUploadEstimate(runImageRows, uploadsForRun);
-        setRuns((prev) => [...prev, { id: runId, status: "running", progress: 0, stageText: "准备中", startTime, elapsedSec: 0, workflowName: runName, pendingUploads: uploadsForRun, uploadEstimate: initialUploadEstimate, batchTotal: repeats, batchImageTotal: repeats, batchDone: 0, batchIndex: 0, taskIds: [] }]);
+        setRuns((prev) => [...prev, { id: runId, status: "running", progress: 0, stageText: "准备中", startTime, elapsedSec: 0, baseUrl, workflowName: runName, pendingUploads: compactPendingUploadsForTaskPreview(uploadsForRun), uploadEstimate: initialUploadEstimate, batchTotal: repeats, batchImageTotal: repeats, batchDone: 0, batchIndex: 0, taskIds: [] }]);
         const queuedPromptIds = [];
         const savedAll = [];
         const pendingPlaceFileNames = [];
@@ -1354,7 +1531,10 @@ export function ComfyShell({
             throwIfCancelled();
             updateRun(runId, { stageText: "上传图片", progress: 15 });
             const token = getEffectiveResultFolderToken(RESULT_WORKBENCH_COMFY);
-            let folder = token ? await uxpFs.getEntryForPersistentToken(token) : null;
+            let folder = null;
+            if (token) {
+                try { folder = await uxpFs.getEntryForPersistentToken(token); } catch (_) { folder = null; }
+            }
             let placeToken = token;
             if (!folder) {
                 folder = await getTempResultFolder();
@@ -1430,6 +1610,7 @@ export function ComfyShell({
                 updateRun(runId, { batchImageTotal, stageText: repeats > 1 ? `保存回图 ${completedRuns}/${repeats}` : "保存回图", progress: Math.min(92, 68 + Math.round(completedRuns * 20 / repeats)) });
                 const savedFileNames = [];
                 for (let i = 0; i < resultUrls.length; i += 1) {
+                    throwIfCancelled();
                     const image = resultImages[i] || null;
                     const saved = await saveImageWithBounds(folder, resultUrls[i], savedAll.length + i + 1, {
                         bounds: placeContext?.bounds ?? null,
@@ -1456,6 +1637,7 @@ export function ComfyShell({
                     });
                     savedFileNames.push(saved.fileName);
                 }
+                throwIfCancelled();
                 savedAll.push(...savedFileNames);
                 if (savedAll.length > batchImageTotal) batchImageTotal = savedAll.length;
                 notifyResultFilesChanged({ folderToken: placeToken });
@@ -1475,13 +1657,16 @@ export function ComfyShell({
                 }
                 if (repeats > 1) {
                     groupedAutoPlaceFileNames.push(...savedFileNames);
-                    updateRun(runId, { placeStatus: "pending", placeSavedFileNames: pendingPlaceFileNames.concat(groupedAutoPlaceFileNames) });
+                    updateRun(runId, { placeSavedFileNames: pendingPlaceFileNames.concat(groupedAutoPlaceFileNames) });
                     return;
                 }
                 try {
+                    throwIfCancelled();
                     await enqueueAutoPlace(savedFileNames, `${runName} 生成`, placeContext?.bounds ?? null, placeToken, placeContext?.docId ?? null);
+                    throwIfCancelled();
                     updateRun(runId, { placeStatus: pendingPlaceFileNames.length > 0 ? "pending" : "placed" });
                 } catch (error) {
+                    if (runCancelRefs.current[runId] === true || abortController?.signal?.aborted || String(error?.message || "") === "已取消") throw error;
                     const canRetry = error && typeof error === "object" && error.canRetry === true;
                     hadPlaceFailure = true;
                     if (canRetry) {
@@ -1512,9 +1697,10 @@ export function ComfyShell({
                         },
                         onQueueStatus: ({ state }) => {
                             const label = state === "pending" ? "Comfy 排队中" : "Comfy 执行中";
+                            const elapsedSec = Math.max(0, Math.floor(elapsedSeconds(startTime)));
                             const text = repeats > 1
-                                ? `${label} ${completedRuns}/${repeats} · ${elapsedSeconds(startTime)}s`
-                                : `${label} · ${elapsedSeconds(startTime)}s`;
+                                ? `${label} ${completedRuns}/${repeats} · ${elapsedSec}s`
+                                : `${label} · ${elapsedSec}s`;
                             updateRun(runId, { stageText: text, progress: Math.min(88, 55 + Math.round(completedRuns * 24 / repeats)) });
                         },
                         pollMs: 1500,
@@ -1526,18 +1712,22 @@ export function ComfyShell({
                     itemFailures.push({ itemIndex, promptId, message: error?.message || String(error) });
                 }
             }));
+            throwIfCancelled();
             if (savedAll.length === 0 && itemFailures.length > 0) {
                 throw new Error(itemFailures[0]?.message || "Comfy 批量任务全部失败");
             }
             const finalAutoReturnOn = readAutoReturnEnabled();
             const finalConcurrentGroupOn = readConcurrentReturnGroupEnabled();
             if (finalAutoReturnOn && repeats > 1 && groupedAutoPlaceFileNames.length > 0 && canAutoPlaceComfyResult(placeContext)) {
+                throwIfCancelled();
                 updateRun(runId, { stageText: "回传到 PS", progress: 95, placeSavedFileNames: pendingPlaceFileNames.concat(groupedAutoPlaceFileNames) });
                 try {
                     await enqueueAutoPlace(groupedAutoPlaceFileNames.slice(), `${runName} 生成`, placeContext?.bounds ?? null, placeToken, placeContext?.docId ?? null, { group: finalConcurrentGroupOn });
+                    throwIfCancelled();
                     groupedAutoPlaceFileNames.length = 0;
                     updateRun(runId, { placeStatus: pendingPlaceFileNames.length > 0 ? "pending" : "placed", placeSavedFileNames: pendingPlaceFileNames.slice() });
                 } catch (error) {
+                    if (runCancelRefs.current[runId] === true || abortController?.signal?.aborted || String(error?.message || "") === "已取消") throw error;
                     const canRetry = error && typeof error === "object" && error.canRetry === true;
                     hadPlaceFailure = true;
                     if (canRetry) {
@@ -1545,6 +1735,7 @@ export function ComfyShell({
                         groupedAutoPlaceFileNames.length = 0;
                         updateRun(runId, { placeStatus: "pending", placeError: error.reason, placeSavedFileNames: pendingPlaceFileNames.slice() });
                     } else {
+                        groupedAutoPlaceFileNames.length = 0;
                         updateRun(runId, { placeStatus: pendingPlaceFileNames.length > 0 ? "pending" : "failed", placeError: error?.reason || error?.message || String(error) });
                     }
                 }
@@ -1557,6 +1748,7 @@ export function ComfyShell({
             const placePatch = pendingPlaceFileNames.length > 0
                 ? { placeStatus: "pending", placeSavedFileNames: pendingPlaceFileNames.slice(), placeBounds: placeContext?.bounds ?? null, placeToken, placeDocId: placeContext?.docId ?? null, placeGroupName: `${runName} 生成`, placeGroupEnabled: repeats > 1 ? finalConcurrentGroupOn : true }
                 : { placeStatus: finalAutoReturnOn ? (hadPlaceFailure ? "failed" : "placed") : "pending" };
+            throwIfCancelled();
             updateRun(runId, { status: "success", progress: 100, stageText: "已完成", completedAt: Date.now(), batchDone: savedAll.length, batchImageTotal, ...placePatch });
             pushStatus(finalAutoReturnOn
                 ? `Comfy 已完成并保存 ${savedAll.length} 张${itemFailures.length > 0 ? `，${itemFailures.length} 个任务失败` : ""}`
@@ -1567,7 +1759,7 @@ export function ComfyShell({
             const cancelled = runCancelRefs.current[runId] === true;
             abortController?.abort?.();
             if (queuedPromptIds.length > 0) {
-                queuedPromptIds.forEach((promptId) => cancelComfyPrompt(baseUrl, promptId).catch(() => {}));
+                queuedPromptIds.forEach((promptId) => cancelComfyPromptOnce(baseUrl, promptId));
             }
             updateRun(runId, { status: cancelled ? "cancelled" : "error", progress: 100, stageText: msg, completedAt: Date.now() });
             if (cancelled) pushStatus("Comfy 任务已取消", 3000);
@@ -1581,7 +1773,7 @@ export function ComfyShell({
             delete runReleaseRefs.current[runId];
             releaseSubmitLock();
         }
-    }, [buildWorkflowDetail, comfyBaseUrl, comfyConnected, selectedWorkflowId, workflowDetail, imageRows, workflowUploadId, pushStatus, updateRun, sharedSettings.successSoundFile, sharedSettings.failSoundFile, paramRows, fieldValues, objectInfo, enqueueAutoPlace]);
+    }, [comfyBaseUrl, comfyConnected, selectedWorkflowId, workflowDetail, imageRows, workflowUploadId, pushStatus, updateRun, sharedSettings.successSoundFile, sharedSettings.failSoundFile, paramRows, fieldValues, objectInfo, enqueueAutoPlace, batchSize, cancelComfyPromptOnce]);
 
     const dismissRun = useCallback((id) => {
         const runItem = runs.find((run) => run.id === id);
@@ -1592,15 +1784,17 @@ export function ComfyShell({
         delete runReleaseRefs.current[id];
         if (runItem?.status === "running") {
             const ids = Array.from(new Set([...(Array.isArray(runItem.taskIds) ? runItem.taskIds : []), runItem.taskId].filter(Boolean)));
-            ids.forEach((taskId) => cancelComfyPrompt(comfyBaseUrl, taskId).catch(() => {}));
+            ids.forEach((taskId) => cancelComfyPromptOnce(runItem?.baseUrl || comfyBaseUrl, taskId));
             pushStatus("Comfy 取消请求已发送", 3000);
         }
         setRuns((prev) => prev.filter((run) => run.id !== id));
-    }, [comfyBaseUrl, pushStatus, runs]);
-
+    }, [cancelComfyPromptOnce, comfyBaseUrl, pushStatus, runs]);
+    const retryingPlaceIdsRef = useRef(new Set());
     const retryPlace = useCallback(async (id) => {
+        if (retryingPlaceIdsRef.current.has(id)) return;
         const runItem = runs.find((run) => run.id === id);
-        if (!runItem?.placeSavedFileNames || !runItem.placeToken) return;
+        if (!runItem || runItem.status === "running" || runItem.placeStatus !== "pending" || !runItem?.placeSavedFileNames || !runItem.placeToken) return;
+        retryingPlaceIdsRef.current.add(id);
         try {
             pushStatus("正在重试贴回图片...", 3000);
             await enqueueAutoPlace(runItem.placeSavedFileNames, runItem.placeGroupName || "Comfy UI 生成", runItem.placeBounds, runItem.placeToken, runItem.placeDocId, { group: runItem.placeGroupEnabled !== false });
@@ -1609,6 +1803,8 @@ export function ComfyShell({
         } catch (error) {
             updateRun(id, { placeError: error?.reason || error?.message || String(error) });
             pushStatus(`贴回失败：${error?.reason || error?.message || error}`, 5000);
+        } finally {
+            retryingPlaceIdsRef.current.delete(id);
         }
     }, [enqueueAutoPlace, pushStatus, runs, updateRun]);
 
@@ -1631,8 +1827,14 @@ export function ComfyShell({
         else retryPlace(runId);
     }, [onRetrySharedPlace, retryPlace, taskRunsForQueue]);
 
-    const state = { comfyBaseUrl, setComfyBaseUrl, comfyConnected, connecting, connectError, workflowList, workflowMessage, selectedWorkflowId, workflowDetail, imageRows, paramRows, fieldValues, pendingUploads: activePendingUploads, capturingImageKey, runs, queueRuns: taskRunsForQueue, submitting };
-    const actions = { setComfyBaseUrl, connect, selectWorkflow, run, setField, captureImage, clearImage, dismissRun, retryPlace, dismissQueueRun, retryQueuePlace };
+    const truncateQueueRun = useCallback((platformOrRunId, maybeRunId) => {
+        const runId = maybeRunId ?? platformOrRunId;
+        const platform = maybeRunId ? platformOrRunId : (taskRunsForQueue.find((run) => run.id === runId)?.platform || "comfy");
+        onTruncateSharedRun?.(platform, runId);
+    }, [onTruncateSharedRun, taskRunsForQueue]);
+
+    const state = { comfyBaseUrl, setComfyBaseUrl, comfyConnected, connecting, connectError, workflowList, workflowMessage, selectedWorkflowId, workflowDetail, imageRows, paramRows, fieldValues, batchSize, pendingUploads: activePendingUploads, capturingImageKey, runs, queueRuns: taskRunsForQueue, submitting };
+    const actions = { setComfyBaseUrl, connect, selectWorkflow, run, setField, setBatchSize, captureImage, clearImage, dismissRun, retryPlace, dismissQueueRun, retryQueuePlace, truncateQueueRun };
     const isHome = currentPage === "home";
 
     return (

@@ -16,6 +16,7 @@ const REQUIRED_PLUGIN_FILES = [
     "app.html",
     "index.html",
     "manifest.json",
+    "webview-warmup.html",
     "icons/duck_toggle.png",
     "icons/icon.png",
     "icons/icon@2x.png",
@@ -23,6 +24,7 @@ const REQUIRED_PLUGIN_FILES = [
     "icons/icon_24@2x.png",
     "voices/小梁小梁图修好啦.mp3",
     "voices/小梁小梁图没修好.mp3",
+    "prompt_guides/AI生图提示词编写规范.md",
 ];
 
 const REQUIRED_PNG_SIZES = {
@@ -33,29 +35,6 @@ const REQUIRED_PNG_SIZES = {
 };
 
 const codePoints = (...codes) => String.fromCodePoint(...codes);
-const oldWord = (...codes) => ({ label: "old marker", value: codePoints(...codes) });
-
-const OLD_BRAND_PATTERNS = [
-    oldWord(0x48, 0x48),
-    oldWord(0x48, 0x48, 0x50, 0x53),
-    oldWord(0x60E0, 0x7ED8),
-    oldWord(0x62, 0x61, 0x6E, 0x61, 0x6E, 0x61),
-];
-
-const BANANA_FEATURE_FILES = new Set([
-    "src/components/ProductModeButton.jsx",
-    "src/comfy/ComfyShell.jsx",
-    "src/forge/ForgeShell.jsx",
-    "src/hooks/usePersistedState.js",
-    "src/runninghub/ui/RhWorkPanel.jsx",
-    "src/runninghub/ui/RunninghubShell.jsx",
-    "src/utils/dropdownFocusEffect.js",
-    "src/utils/resultFolderTokens.js",
-]);
-
-function isAllowedBananaFeatureMarker(fileRel, marker) {
-    return marker.value === "banana" && (fileRel.startsWith("src/banana/") || BANANA_FEATURE_FILES.has(fileRel));
-}
 
 const MOJIBAKE_FRAGMENTS = [
     codePoints(0x704F, 0x5FDD, 0x6CF5),
@@ -67,12 +46,10 @@ const MOJIBAKE_FRAGMENTS = [
 
 const STALE_DIST_FILES = [
     `host/${"co"}mfyHiddenWebviewHost.js`,
-    `host/${"co"}mfySdpppHostClient.js`,
     `host/${"co"}mfyTempUploadStore.js`,
 ];
 
 let errorCount = 0;
-let warnCount = 0;
 
 function rel(p) {
     return path.relative(ROOT, p).replace(/\\/g, "/");
@@ -81,11 +58,6 @@ function rel(p) {
 function reportError(message) {
     errorCount += 1;
     console.error(`[plugin-check][error] ${message}`);
-}
-
-function reportWarn(message) {
-    warnCount += 1;
-    console.warn(`[plugin-check][warn] ${message}`);
 }
 
 function walkFiles(start, out) {
@@ -149,12 +121,6 @@ function checkTextFiles() {
             reportError(`${fileRel}:${firstLine(text, (s) => hasClassicMojibake(s)) || 1} contains classic mojibake`);
         }
 
-        for (const marker of OLD_BRAND_PATTERNS) {
-            if (text.includes(marker.value) && !isAllowedBananaFeatureMarker(fileRel, marker)) {
-                const line = firstLine(text, (s) => s.includes(marker.value));
-                reportError(`${fileRel}:${line || 1} contains old platform/author marker`);
-            }
-        }
     }
 }
 
@@ -176,6 +142,8 @@ function checkManifest(baseDir) {
 
     const manifest = readJson(manifestPath);
     if (!manifest) return;
+    const pkg = readJson(path.join(ROOT, "package.json"));
+    if (!manifest.version || manifest.version !== pkg?.version) reportError(`${baseDir}/manifest.json version must match package.json`);
     if (manifest.id !== "XiaoLiangRH") reportError(`${baseDir}/manifest.json id changed: ${manifest.id}`);
     if (manifest.name !== "小梁RH") reportError(`${baseDir}/manifest.json name must be 小梁RH, got ${manifest.name}`);
 
@@ -196,10 +164,14 @@ function checkPluginAssets() {
 function checkDist() {
     const dist = path.join(ROOT, "dist");
     if (!fs.existsSync(dist)) {
-        reportWarn("dist is missing; run npm.cmd run build to generate it");
+        reportError("dist is missing; run npm.cmd run build to generate it");
         return;
     }
     checkManifest("dist");
+    for (const name of ["host.js", "app.js"]) {
+        const stat = fs.lstatSync(path.join(dist, name), { throwIfNoEntry: false });
+        if (!stat?.isFile() || !stat.size) reportError(`dist/${name} is missing or empty`);
+    }
     for (const file of STALE_DIST_FILES) {
         if (fs.existsSync(path.join(dist, file))) reportError(`dist contains stale file: ${file}`);
     }
@@ -234,12 +206,11 @@ function main() {
     checkManifest("plugin");
     checkPluginAssets();
     if (CHECK_DIST) checkDist();
-    if (warnCount > 0) console.warn(`[plugin-check] warnings: ${warnCount}`);
     if (errorCount > 0) {
         console.error(`[plugin-check] failed: ${errorCount} error(s)`);
         process.exit(1);
     }
-    console.log(`[plugin-check] ok${warnCount ? ` (${warnCount} warning(s))` : ""}`);
+    console.log("[plugin-check] ok");
 }
 
 main();

@@ -1,4 +1,9 @@
 import { isInWebView, storage } from "./uxpBridge.js";
+const {
+    normalizeSecureSettingsBundle,
+    rehydrateSecureSettings,
+    splitSecureSettings,
+} = require("./secureSettingsRules.js");
 
 const SAVE_DELAY_MS = 300;
 const RETRY_DELAY_MS = 700;
@@ -6,12 +11,23 @@ const BRIDGE_TIMEOUT_MS = 3500;
 const BRIDGE_POLL_MS = 60;
 const MAX_BRIDGE_ATTEMPTS = 3;
 const READ_RETRY_DELAYS = [0, 80, 160, 320, 640];
+const VOLATILE_UPLOAD_STORAGE_KEYS = [
+    "rh_pending_uploads",
+    "com" + "fy_pending_uploads",
+    "ba" + "nana_pending_upload",
+    "ba" + "nana_multi_uploads",
+];
 
 const state = {
     cache: {},
     loaded: false,
+    secureInitialized: false,
+    secureAvailable: false,
+    secureBundle: normalizeSecureSettingsBundle(),
     saveTimer: null,
     retryTimer: null,
+    writePromise: null,
+    writeDirty: false,
 };
 
 function bridgeAvailable() {
@@ -26,22 +42,39 @@ function isSettingsObject(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function setCache(value) {
-    state.cache = isSettingsObject(value) ? value : {};
+async function initializeSecureSettings() {
+    if (state.secureInitialized) return;
+    const result = await storage.migrateSettingsSecrets();
+    if (result?.ok === true && result?.available === true) {
+        state.secureInitialized = true;
+        state.secureAvailable = true;
+        state.secureBundle = normalizeSecureSettingsBundle(result.bundle);
+        return;
+    }
+    if (result?.ok === true && result?.available === false) {
+        state.secureInitialized = true;
+        state.secureAvailable = false;
+        state.secureBundle = normalizeSecureSettingsBundle();
+        console.warn("[persistentStorage] UXP 安全存储不可用，已保留原 settings.json，未迁移密钥。");
+        return;
+    }
+    state.secureInitialized = false;
+    state.secureAvailable = false;
+    throw new Error(result?.error || "UXP 安全存储初始化失败");
+}
+
+function setCacheFromSettings(value) {
+    const settings = isSettingsObject(value) ? value : {};
+    state.cache = state.secureAvailable
+        ? rehydrateSecureSettings(settings, state.secureBundle)
+        : settings;
     state.loaded = true;
 }
 
 async function quarantineSettings(reason) {
-    try {
-        const result = await storage.quarantineAndResetSettings();
-        if (result?.ok) {
-            console.info(`[persistentStorage] 已隔离损坏的 settings.json（${reason}）。`);
-        } else {
-            console.warn("[persistentStorage] 隔离 settings.json 未成功:", result?.error || result);
-        }
-    } catch (error) {
-        console.warn("[persistentStorage] 隔离 settings.json 异常:", error?.message || error);
-    }
+    const result = await storage.quarantineAndResetSettings();
+    if (!result?.ok || !result.backupWritten) throw new Error(result?.error || "配置隔离未完成，已阻止覆盖");
+    console.info(`[persistentStorage] 已隔离损坏的 settings.json（${reason}）。`);
 }
 
 async function waitForBridge(timeoutMs = BRIDGE_TIMEOUT_MS) {
@@ -54,19 +87,49 @@ async function waitForBridge(timeoutMs = BRIDGE_TIMEOUT_MS) {
     return bridgeAvailable();
 }
 
-async function writeCacheNow() {
+async function writeCacheOnce() {
     if (!isInWebView()) return false;
     if (!state.loaded) {
         console.warn("[persistentStorage] 设置尚未加载完成，已跳过写入 settings.json。");
         return false;
     }
     try {
-        await storage.writeSettings(JSON.stringify(state.cache));
+        const snapshot = { ...state.cache };
+        let settingsToWrite = snapshot;
+        if (state.secureAvailable) {
+            const split = splitSecureSettings(snapshot);
+            const secureResult = await storage.writeSecureSettings(split.bundle);
+            if (!secureResult?.ok) throw new Error(secureResult?.error || "安全存储写入失败");
+            state.secureBundle = split.bundle;
+            settingsToWrite = split.settings;
+        }
+        const result = await storage.writeSettings(JSON.stringify(settingsToWrite));
+        if (result?.ok === false) throw new Error(result.error || "写入设置失败");
         return true;
     } catch (error) {
         console.warn("[persistentStorage] writeSettings 失败:", error?.message || error);
         return false;
     }
+}
+
+function writeCacheNow() {
+    if (state.writePromise) {
+        state.writeDirty = true;
+        return state.writePromise;
+    }
+    state.writePromise = (async () => {
+        let lastOk = true;
+        try {
+            do {
+                state.writeDirty = false;
+                lastOk = await writeCacheOnce();
+            } while (state.writeDirty);
+            return lastOk;
+        } finally {
+            state.writePromise = null;
+        }
+    })();
+    return state.writePromise;
 }
 
 function queueSave() {
@@ -85,6 +148,17 @@ function queueSave() {
     }, SAVE_DELAY_MS);
 }
 
+function dropVolatileUploadState() {
+    let changed = false;
+    for (const key of VOLATILE_UPLOAD_STORAGE_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(state.cache, key)) continue;
+        delete state.cache[key];
+        changed = true;
+    }
+    if (changed) queueSave();
+    return changed;
+}
+
 function flushNow() {
     if (state.saveTimer) {
         clearTimeout(state.saveTimer);
@@ -96,20 +170,17 @@ function flushNow() {
 async function readSettingsOnce() {
     if (!isInWebView()) return false;
     try {
+        await initializeSecureSettings();
         const raw = await storage.readSettings();
         if (raw === null) {
-            setCache({});
+            setCacheFromSettings({});
             console.info("[persistentStorage] 未读取到 settings.json，按首次启动处理。");
             return true;
         }
-        if (typeof raw !== "string") {
-            setCache({});
-            console.warn("[persistentStorage] readSettings 返回非字符串，已使用空配置。", typeof raw);
-            return true;
-        }
+        if (typeof raw !== "string") throw new Error("readSettings 返回无效内容，已阻止覆盖");
         const text = raw.replace(/^\uFEFF/, "").trim();
         if (!text) {
-            setCache({});
+            setCacheFromSettings({});
             console.info("[persistentStorage] settings.json 为空，已使用空配置。");
             return true;
         }
@@ -118,15 +189,18 @@ async function readSettingsOnce() {
             parsed = JSON.parse(text);
         } catch {
             await quarantineSettings("JSON 解析失败");
-            setCache({});
+            setCacheFromSettings({});
             return true;
         }
         if (!isSettingsObject(parsed)) {
             await quarantineSettings("根节点非普通对象");
-            setCache({});
+            setCacheFromSettings({});
             return true;
         }
-        setCache(parsed);
+        setCacheFromSettings(parsed);
+        if (dropVolatileUploadState()) {
+            console.info("[persistentStorage] dropped volatile upload state from settings.json");
+        }
         console.info(`[persistentStorage] 已加载 ${Object.keys(state.cache).length} 个设置键。`);
         return true;
     } catch (error) {
@@ -169,10 +243,13 @@ export function createPersistentStorage() {
             return Object.prototype.hasOwnProperty.call(state.cache, key) ? state.cache[key] : null;
         },
         setItem(key, value) {
-            state.cache[key] = String(value);
+            const next = String(value);
+            if (Object.prototype.hasOwnProperty.call(state.cache, key) && state.cache[key] === next) return;
+            state.cache[key] = next;
             queueSave();
         },
         removeItem(key) {
+            if (!Object.prototype.hasOwnProperty.call(state.cache, key)) return;
             delete state.cache[key];
             queueSave();
         },

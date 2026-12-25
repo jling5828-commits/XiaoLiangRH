@@ -7,19 +7,20 @@
 
 import {
     RH_DEFAULT_BASE_URL,
+    RH_DEFAULT_GLOBAL_TIMEOUT_MS,
     RH_DEFAULT_POLL_INITIAL_MS,
     RH_DEFAULT_POLL_MAX_MS,
 } from "./constants.js";
 import { normalizeTaskEnvelope } from "./envelope.js";
 import { formatRhError, isRhPermissionError } from "./rhErrorCodes.js";
+import { normalizeRhBaseUrl } from "./rhBaseUrl.js";
 
-const OFFICIAL_RH_ORIGINS = Object.freeze([
-    "https://www.runninghub.cn",
-    "https://runninghub.cn",
-]);
+const { RH_RESOURCE_WORKFLOW, normalizeRhResourceType } = require("./rhResourceType.js");
 
 const KNOWN_V2_PENDING = new Set(["CREATE", "CREATED", "QUEUED", "RUNNING", "PENDING", "WAITING", "PROCESSING", "GENERATING"]);
 const GENERIC_FAILED_CONFIRM_ROUNDS = 3;
+const MAX_EMPTY_SUCCESS_ROUNDS = 3;
+const MAX_NON_TRANSIENT_POLL_ERRORS = 5;
 const RESULT_URL_WEIGHTS = Object.freeze({
     originurl: 180,
     origin_url: 180,
@@ -48,10 +49,8 @@ function plainObject(value) {
 }
 
 function keepOfficialBaseUrl(input) {
-    const value = textOf(input || RH_DEFAULT_BASE_URL).replace(/\/+$/, "");
-    if (OFFICIAL_RH_ORIGINS.some((origin) => value === origin || value.startsWith(origin + "/"))) {
-        return { ok: true, value };
-    }
+    const value = normalizeRhBaseUrl(input || RH_DEFAULT_BASE_URL);
+    if (value) return { ok: true, value };
     return { ok: false, message: "baseUrl 仅允许官方 https 域名" };
 }
 
@@ -60,7 +59,20 @@ function abortError() {
 }
 
 function isAbortLike(error) {
-    return error && typeof error === "object" && error.name === "AbortError";
+    return !!(error && typeof error === "object" && (error.name === "AbortError" || error.code === "RH_REQUEST_CANCELLED"));
+}
+
+function isTransientNetworkBlip(error) {
+    if (!error || typeof error !== "object") return false;
+    if (isAbortLike(error)) return false;
+    const code = textOf(error.code);
+    if (code === "RH_REQUEST_TIMEOUT" || code === "RH_UPLOAD_TIMEOUT" || code === "RH_REQUEST_CANCELLED") return false;
+    if (code === "RH_NETWORK_FAILED") return true;
+    const status = Number(error.status);
+    if (status === 0 && /Network request failed|Failed to fetch|Load failed|RH_NETWORK_FAILED|网络请求失败|无法连接/i.test(textOf(error.message))) {
+        return true;
+    }
+    return false;
 }
 
 function waitFor(ms, signal) {
@@ -88,17 +100,40 @@ function nextDelay(attempt, initialMs, maxMs) {
     return Math.round(growth * (0.9 + Math.random() * 0.2));
 }
 
-async function retryTransient(work, { attempts = 3, delayMs = 350 } = {}) {
+function resolvedGlobalTimeoutMs(value) {
+    const timeoutMs = Number(value);
+    return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : RH_DEFAULT_GLOBAL_TIMEOUT_MS;
+}
+
+async function waitForNextPoll(ctx, round) {
+    if (ctx.isAborted()) return "cancel";
+    const remainingMs = ctx.remainingMs();
+    if (remainingMs <= 0) return "timeout";
+    try {
+        await waitFor(Math.min(nextDelay(round, ctx.pollInitial, ctx.pollMax), remainingMs), ctx.signal);
+    } catch (error) {
+        if (isAbortLike(error) || ctx.isAborted()) return "cancel";
+        throw error;
+    }
+    if (ctx.isAborted()) return "cancel";
+    return ctx.isTimedOut() ? "timeout" : "continue";
+}
+
+async function retryTransient(work, { attempts = 3, delayMs = 350, signal, networkAttempts = 2, isStopped } = {}) {
     let last;
     for (let index = 0; index < attempts; index++) {
+        if (signal?.aborted || isStopped?.()) throw abortError();
         try {
             return await work(index);
         } catch (error) {
             last = error;
+            if (signal?.aborted || isStopped?.() || isAbortLike(error)) throw error;
             const status = Number(error?.status);
-            const canRetry = status === 429 || status >= 500;
+            const isHttpTransient = status === 429 || status >= 500;
+            const isNetTransient = isTransientNetworkBlip(error) && index + 1 < networkAttempts;
+            const canRetry = isHttpTransient || isNetTransient;
             if (!canRetry || index >= attempts - 1) throw error;
-            await waitFor(delayMs * (index + 1));
+            await waitFor(delayMs * (index + 1), signal);
         }
     }
     throw last;
@@ -123,24 +158,26 @@ function progressEmitter(onProgress) {
 function normalizeRunInputs(opts, toWebappId) {
     const apiKey = textOf(opts?.apiKey);
     if (!apiKey) return { ok: false, message: "未配置 API Key" };
+    const resourceType = normalizeRhResourceType(opts?.resourceType);
     const webappId = toWebappId(opts?.webappId);
-    if (!webappId || !/^\d+$/.test(webappId)) return { ok: false, message: "webappId 无效" };
+    if (!webappId || !/^\d+$/.test(webappId)) return { ok: false, message: resourceType === RH_RESOURCE_WORKFLOW ? "workflowId 无效" : "webappId 无效" };
     const nodeInfoList = Array.isArray(opts?.nodeInfoList) ? opts.nodeInfoList : [];
-    if (nodeInfoList.length === 0) return { ok: false, message: "nodeInfoList 不能为空" };
+    if (nodeInfoList.length === 0 && resourceType !== RH_RESOURCE_WORKFLOW) return { ok: false, message: "nodeInfoList 不能为空" };
     for (let index = 0; index < nodeInfoList.length; index++) {
         const row = plainObject(nodeInfoList[index]);
         if (!row) return { ok: false, message: `nodeInfoList[${index}] 无效` };
         if (!textOf(row.nodeId)) return { ok: false, message: `nodeInfoList[${index}] 缺少 nodeId` };
         if (!textOf(row.fieldName)) return { ok: false, message: `nodeInfoList[${index}] 缺少 fieldName` };
     }
-    return { ok: true, apiKey, webappId, nodeInfoList };
+    return { ok: true, apiKey, webappId, resourceType, nodeInfoList };
 }
 
 export function validateXlrhUploadSpecs(rawUploads) {
     if (!Array.isArray(rawUploads) || rawUploads.length === 0) return { ok: true, uploads: [] };
     const uploads = [];
     const targetKeys = new Set();
-    const payloadKeys = new Set();
+    const sessionIds = new Set();
+    const imageData = new Set();
     for (let index = 0; index < rawUploads.length; index++) {
         const src = plainObject(rawUploads[index]);
         if (!src) return { ok: false, message: `uploads[${index}] 无效` };
@@ -156,7 +193,9 @@ export function validateXlrhUploadSpecs(rawUploads) {
         const targetKey = `${nodeId}\n${fieldName}`;
         if (targetKeys.has(targetKey)) return { ok: false, message: `uploads[${index}] 重复映射目标 ${nodeId}::${fieldName}` };
         targetKeys.add(targetKey);
-        const payloadKey = uploadSessionId ? `session:${uploadSessionId}` : `base64:${fileBase64.length}:${fileBase64.slice(0, 32)}`;
+        // Compare full values without concatenating another copy of a potentially large image.
+        const payloadKeys = uploadSessionId ? sessionIds : imageData;
+        const payloadKey = uploadSessionId || fileBase64;
         if (payloadKeys.has(payloadKey)) return { ok: false, message: `uploads[${index}] 检测到同图多槽复用` };
         payloadKeys.add(payloadKey);
         uploads.push({
@@ -205,10 +244,20 @@ async function uploadAllImages(ctx, nodeInfoList) {
         ctx.emit("upload", `上传 ${count}/${uploads.length}`, 300, null);
         let uploaded;
         try {
-            uploaded = await ctx.services.uploadBinary(ctx, upload, {
-                onUploadReady: (info) => ctx.emit("upload", uploadProgressText(count, uploads.length, info), 0, null),
-            });
+            uploaded = await retryTransient(
+                () => ctx.services.uploadBinary(ctx, upload, {
+                    onUploadReady: (info) => ctx.emit("upload", uploadProgressText(count, uploads.length, info), 0, null),
+                }),
+                { attempts: 2, delayMs: 500, signal: ctx.signal, networkAttempts: 2, isStopped: ctx.isAborted }
+            );
         } catch (error) {
+            if (ctx.isAborted() || isAbortLike(error)) return { type: "cancel" };
+            const permissionDenied = isRhPermissionError({
+                status: error?.status,
+                code: error?.code,
+                message: error?.message || String(error),
+                rawBody: error?.rawBody,
+            });
             const message = formatRhError({
                 status: error?.status,
                 code: error?.code,
@@ -219,6 +268,9 @@ async function uploadAllImages(ctx, nodeInfoList) {
                 value: {
                     success: false,
                     message: `上传失败（第 ${count} 个文件）: ${message}`,
+                    ...(error?.status != null ? { status: error.status } : {}),
+                    ...(error?.code != null ? { code: error.code } : {}),
+                    ...(permissionDenied ? { permissionDenied: true } : {}),
                     detail: {
                         error,
                         diagnostic: {
@@ -381,8 +433,17 @@ function attachProgressSocket(url, nodeMap, ctx, activeRef) {
     socket.onclose = () => {};
 
     const close = () => {
+        if (ctx.signal) {
+            try {
+                ctx.signal.removeEventListener("abort", close);
+            } catch {
+                /* ignore */
+            }
+        }
         try {
-            if (socket && socket.readyState === WebSocket.OPEN) socket.close();
+            if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+                socket.close();
+            }
         } catch {
             /* ignore */
         }
@@ -446,64 +507,140 @@ function urlsFromV2(raw) {
 function urlsFromLegacy(raw) {
     const env = normalizeTaskEnvelope(raw);
     const data = Array.isArray(env.data) ? env.data : [];
-    return { urls: chooseResultUrls(data), items: data };
+    return {
+        code: env.code,
+        message: env.message,
+        urls: chooseResultUrls(data),
+        items: data,
+    };
 }
 
-async function fetchLegacyUntilReady(ctx, taskId) {
+function isTransientPollFailure(error) {
+    const status = Number(error?.status);
+    return (
+        status === 429 ||
+        status === 408 ||
+        status >= 500 ||
+        isTransientNetworkBlip(error) ||
+        textOf(error?.code) === "RH_REQUEST_TIMEOUT"
+    );
+}
+
+async function fetchLegacyUntilReady(ctx, taskId, { maxEmptyRounds = 0 } = {}) {
+    let emptyRounds = 0;
+    let consecutiveErrors = 0;
     for (let round = 0; ; round++) {
         if (ctx.isAborted()) return { type: "cancel" };
+        if (ctx.isTimedOut()) return { type: "timeout" };
         ctx.emit("fetch_result_fallback", `获取结果（legacy）${round + 1}`, 1200, null);
         try {
             const legacy = await ctx.services.queryLegacyOutputs(ctx, taskId);
             const parsed = urlsFromLegacy(legacy?.json);
             if (parsed.urls.length > 0) return { type: "ok", fileUrls: parsed.urls, raw: legacy?.json };
+            if (parsed.code && parsed.code !== 0) {
+                const legacyCode = Number(parsed.code);
+                if (legacyCode === 804 || legacyCode === 813 || /APIKEY_TASK_IS_RUNNING|APIKEY_TASK_IS_QUEUED/i.test(String(parsed.message || ""))) {
+                    consecutiveErrors = 0;
+                } else {
+                    const msg = parsed.message || formatRhError({ code: parsed.code });
+                    if (isRhPermissionError({ code: parsed.code, message: msg })) {
+                        return { type: "failed", code: parsed.code, permissionDenied: true, message: msg, raw: legacy?.json };
+                    }
+                    if (!isTransientPollFailure({ status: legacy?.status, code: parsed.code })) {
+                        consecutiveErrors += 1;
+                        if (consecutiveErrors >= MAX_NON_TRANSIENT_POLL_ERRORS) {
+                            return { type: "failed", code: parsed.code, message: msg, raw: legacy?.json };
+                        }
+                    } else {
+                        consecutiveErrors = 0;
+                    }
+                }
+            } else {
+                consecutiveErrors = 0;
+                if (maxEmptyRounds > 0 && ++emptyRounds >= maxEmptyRounds) {
+                    return { type: "empty", raw: legacy?.json };
+                }
+            }
         } catch (error) {
-            if (isAbortLike(error)) return { type: "cancel" };
-            if (isRhPermissionError({ status: error?.status, message: error?.message || String(error), rawBody: error?.rawBody })) {
+            if (isAbortLike(error) || ctx.isAborted()) return { type: "cancel" };
+            if (isRhPermissionError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody })) {
                 return {
                     type: "failed",
-                    message: formatRhError({ status: error?.status, message: error?.message || String(error), rawBody: error?.rawBody }),
+                    code: error?.code,
+                    status: error?.status,
+                    permissionDenied: true,
+                    message: formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody }),
                     raw: error,
                 };
             }
+            if (!isTransientPollFailure(error)) {
+                consecutiveErrors += 1;
+                if (consecutiveErrors >= MAX_NON_TRANSIENT_POLL_ERRORS) {
+                    return {
+                        type: "failed",
+                        message: formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody }),
+                        raw: error,
+                    };
+                }
+            } else {
+                consecutiveErrors = 0;
+            }
             if (round === 0 || round % 5 === 0) {
-                ctx.emit("fetch_result_fallback", `获取结果（legacy）失败（将继续重试）: ${formatRhError({ status: error?.status, message: error?.message || String(error) })}`, 2500, null);
+                ctx.emit("fetch_result_fallback", `获取结果（legacy）失败（将继续重试）: ${formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error) })}`, 2500, null);
             }
         }
-        await waitFor(nextDelay(round, ctx.pollInitial, ctx.pollMax), ctx.signal).catch(() => null);
+        const waitState = await waitForNextPoll(ctx, round);
+        if (waitState !== "continue") return { type: waitState };
     }
 }
 
 async function fetchV2UntilReady(ctx, taskId) {
     let genericFailed = 0;
+    let emptySuccessRounds = 0;
+    let consecutiveStatusErrors = 0;
     for (let round = 0; ; round++) {
         if (ctx.isAborted()) return { type: "cancel" };
+        if (ctx.isTimedOut()) return { type: "timeout" };
         ctx.emit("fetch_result", `获取结果 ${round + 1}`, 1200, null);
         let result;
         try {
-            result = await retryTransient(() => ctx.services.queryResultV2(ctx, taskId), { attempts: 3, delayMs: 400 });
+            result = await retryTransient(() => ctx.services.queryResultV2(ctx, taskId), { attempts: 3, delayMs: 400, signal: ctx.signal, networkAttempts: 2, isStopped: ctx.isAborted });
         } catch (error) {
-            if (isAbortLike(error)) return { type: "cancel" };
-            if (isRhPermissionError({ status: error?.status, message: error?.message || String(error), rawBody: error?.rawBody })) {
+            if (isAbortLike(error) || ctx.isAborted()) return { type: "cancel" };
+            if (isRhPermissionError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody })) {
                 return {
                     type: "failed",
-                    message: formatRhError({ status: error?.status, message: error?.message || String(error), rawBody: error?.rawBody }),
+                    code: error?.code,
+                    status: error?.status,
+                    permissionDenied: true,
+                    message: formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody }),
+                    raw: error,
+                };
+            }
+            const isTransientErr = isTransientPollFailure(error);
+            if (!isTransientErr && ++consecutiveStatusErrors >= MAX_NON_TRANSIENT_POLL_ERRORS) {
+                return {
+                    type: "failed",
+                    message: formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody }),
                     raw: error,
                 };
             }
             if (round === 0 || round % 5 === 0) {
-                ctx.emit("fetch_result", `获取结果失败（将继续重试）: ${formatRhError({ status: error?.status, message: error?.message || String(error) })}`, 2500, null);
+                ctx.emit("fetch_result", `获取结果失败（将继续重试）: ${formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error) })}`, 2500, null);
             }
-            await waitFor(nextDelay(round, ctx.pollInitial, ctx.pollMax), ctx.signal).catch(() => null);
+            const waitState = await waitForNextPoll(ctx, round);
+            if (waitState !== "continue") return { type: waitState };
             continue;
         }
+        consecutiveStatusErrors = 0;
 
         if (result?.kind !== "ok" || !result.raw) return { type: "invalid_v2" };
         const status = textOf(result.status).toUpperCase();
         if (status === "FAILED") {
             if (!textOf(result.errorCode) && !textOf(result.errorMessage) && ++genericFailed < GENERIC_FAILED_CONFIRM_ROUNDS) {
                 ctx.emit("fetch_result", "任务短暂返回失败，正在复查", 2500, null);
-                await waitFor(nextDelay(round, ctx.pollInitial, ctx.pollMax), ctx.signal).catch(() => null);
+                const waitState = await waitForNextPoll(ctx, round);
+                if (waitState !== "continue") return { type: waitState };
                 continue;
             }
             return {
@@ -519,30 +656,120 @@ async function fetchV2UntilReady(ctx, taskId) {
         if (status === "SUCCESS") {
             const urls = urlsFromV2(result.raw);
             if (urls.length > 0) return { type: "ok", fileUrls: urls, raw: result.raw };
-        } else if (status && !KNOWN_V2_PENDING.has(status)) {
-            ctx.emit("fetch_result", `任务状态 ${result.status}，继续等待`, 2500, null);
+            if (++emptySuccessRounds >= MAX_EMPTY_SUCCESS_ROUNDS) {
+                return { type: "empty_v2", raw: result.raw };
+            }
+        } else {
+            emptySuccessRounds = 0;
+            if (status && !KNOWN_V2_PENDING.has(status)) {
+                ctx.emit("fetch_result", `任务状态 ${result.status}，继续等待`, 2500, null);
+            }
         }
-        await waitFor(nextDelay(round, ctx.pollInitial, ctx.pollMax), ctx.signal).catch(() => null);
+        const waitState = await waitForNextPoll(ctx, round);
+        if (waitState !== "continue") return { type: waitState };
     }
 }
 
 async function cancelIfPossible(ctx, taskId) {
-    if (!taskId) return;
+    if (!taskId || ctx.cancelledTaskId === taskId) return;
+    ctx.cancelledTaskId = taskId;
     try {
-        await ctx.services.cancelTask(ctx, taskId);
+        const requestTimeoutMs = Math.min(5000, Number(ctx.requestTimeoutMs) || 5000);
+        await ctx.services.cancelTask({ ...ctx, requestTimeoutMs, signal: undefined, isAborted: () => false }, taskId);
     } catch {
         /* best effort */
     }
 }
 
+// A deadline must also interrupt a stuck upload/submit/poll, not just the delay between polls.
+// Some hosts ignore AbortSignal. Race the entire job and ignore late progress in that case.
+async function withRunLifetime(ctx, work) {
+    const parent = ctx.signal;
+    const controller = typeof AbortController === "undefined" ? null : new AbortController();
+    const emit = ctx.emit;
+    let timer;
+    let finished = false;
+    let stopResult;
+    let resolveStop;
+    const interrupted = new Promise((resolve) => { resolveStop = resolve; });
+    const stop = (timeout) => {
+        if (finished || stopResult) return;
+        stopResult = timeout
+            ? timedOutResult(ctx, ctx.taskId, ctx.nodeErrors)
+            : { success: false, cancelled: true, taskId: ctx.taskId, message: "已取消", nodeErrors: ctx.nodeErrors || [] };
+        resolveStop(stopResult);
+        controller?.abort();
+        // Fire once, on a fresh request, without waiting for an unresponsive cancellation API.
+        void cancelIfPossible(ctx, ctx.taskId);
+    };
+    const cancel = () => stop(false);
+    const armDeadline = () => {
+        const ms = ctx.remainingMs();
+        if (ms <= 0) stop(true);
+        else timer = setTimeout(armDeadline, Math.min(ms, 0x7fffffff));
+    };
+    ctx.signal = controller?.signal || parent;
+    ctx.isAborted = () => Boolean(stopResult || parent?.aborted);
+    ctx.emit = (...args) => {
+        if (!finished && !ctx.isAborted() && !ctx.isTimedOut()) emit(...args);
+    };
+    try {
+        if (parent?.aborted) cancel();
+        else parent?.addEventListener("abort", cancel, { once: true });
+        if (!stopResult) armDeadline();
+        if (stopResult) return stopResult;
+        const outcome = await Promise.race([work(), interrupted]);
+        if (parent?.aborted) cancel();
+        else if (ctx.isTimedOut()) stop(true);
+        return stopResult || outcome;
+    } finally {
+        finished = true;
+        clearTimeout(timer);
+        parent?.removeEventListener("abort", cancel);
+        ctx.closeSocket?.();
+    }
+}
+
+function timedOutResult(ctx, taskId, nodeErrors = []) {
+    const seconds = Math.max(1, Math.ceil(ctx.globalTimeoutMs / 1000));
+    return {
+        success: false,
+        cancelled: false,
+        timedOut: true,
+        taskId,
+        message: `任务等待超时（${seconds}秒）`,
+        nodeErrors,
+    };
+}
+
 function failedByFetchResult(result, taskId, nodeErrors) {
     const errors = [...(Array.isArray(nodeErrors) ? nodeErrors : []), ...parsePromptTips(result?.promptTips)];
+    const code = result?.code ?? result?.errorCode;
+    const permissionDenied = Boolean(result?.permissionDenied) || isRhPermissionError({
+        code,
+        status: result?.status,
+        errorCode: result?.errorCode,
+        errorMessage: result?.errorMessage,
+        message: result?.message,
+        detail: result?.raw,
+    });
     const formatted = formatRhError({
+        code,
+        status: result?.status,
         errorCode: result?.errorCode,
         errorMessage: result?.errorMessage,
         message: result?.message,
     });
-    return { success: false, taskId, message: formatted, detail: result?.raw, nodeErrors: errors };
+    return {
+        success: false,
+        taskId,
+        message: formatted,
+        detail: result?.raw,
+        nodeErrors: errors,
+        ...(code != null && code !== "" ? { code } : {}),
+        ...(result?.status != null ? { status: result.status } : {}),
+        ...(permissionDenied ? { permissionDenied: true } : {}),
+    };
 }
 
 function successResult(taskId, fileUrls, warnings, nodeErrors, submitPack, meta) {
@@ -570,15 +797,25 @@ async function resolveTaskResult(ctx, taskId, warnings, nodeErrors, submitPack) 
         await cancelIfPossible(ctx, taskId);
         return { success: false, cancelled: true, taskId, message: "已取消", nodeErrors };
     }
+    if (v2Result?.type === "timeout") {
+        await cancelIfPossible(ctx, taskId);
+        return timedOutResult(ctx, taskId, nodeErrors);
+    }
     if (v2Result?.type === "ok") {
         return successResult(taskId, v2Result.fileUrls, warnings, nodeErrors, submitPack, { v2: v2Result.raw, submit: submitPack.raw });
     }
     if (v2Result?.type === "failed") return failedByFetchResult(v2Result, taskId, nodeErrors);
 
-    const legacy = await fetchLegacyUntilReady(ctx, taskId);
+    const legacy = await fetchLegacyUntilReady(ctx, taskId, {
+        maxEmptyRounds: v2Result?.type === "empty_v2" ? MAX_EMPTY_SUCCESS_ROUNDS : 0,
+    });
     if (legacy.type === "cancel") {
         await cancelIfPossible(ctx, taskId);
         return { success: false, cancelled: true, taskId, message: "已取消", nodeErrors };
+    }
+    if (legacy.type === "timeout") {
+        await cancelIfPossible(ctx, taskId);
+        return timedOutResult(ctx, taskId, nodeErrors);
     }
     if (legacy.type === "ok") {
         warnings.push("已使用 deprecated /task/openapi/outputs 获取结果，建议确认 openapi/v2/query 可用性");
@@ -599,41 +836,59 @@ export async function runXlrhAiAppJob(opts, services) {
     const uploadCheck = validateXlrhUploadSpecs(Array.isArray(opts?.uploads) ? opts.uploads : []);
     if (!uploadCheck.ok) return { success: false, message: `上传参数无效: ${uploadCheck.message}` };
 
+    const globalTimeoutMs = resolvedGlobalTimeoutMs(opts?.globalTimeoutMs ?? opts?.timeoutMs);
+    const deadlineAt = Date.now() + globalTimeoutMs;
     const ctx = {
         services,
         baseUrl: base.value,
         apiKey: checked.apiKey,
         webappId: checked.webappId,
+        resourceType: checked.resourceType,
         signal: opts?.signal,
         requestTimeoutMs: opts?.requestTimeoutMs,
         pollInitial: opts?.pollInitialMs ?? RH_DEFAULT_POLL_INITIAL_MS,
         pollMax: opts?.pollMaxMs ?? RH_DEFAULT_POLL_MAX_MS,
+        globalTimeoutMs,
+        deadlineAt,
         uploads: uploadCheck.uploads,
         emit: progressEmitter(opts?.onProgress),
-        isAborted: () => opts?.signal?.aborted === true,
+        isTimedOut: () => Date.now() >= deadlineAt,
+        remainingMs: () => Math.max(0, deadlineAt - Date.now()),
     };
 
+    return withRunLifetime(ctx, () => executeRun(ctx, checked, opts));
+}
+
+async function executeRun(ctx, checked, opts) {
+    const { services } = ctx;
     const warnings = [];
     const nodeInfoList = cloneNodeInfoList(checked.nodeInfoList);
     const uploaded = await uploadAllImages(ctx, nodeInfoList);
     if (uploaded.type === "cancel") return { success: false, cancelled: true, message: "已取消" };
     if (uploaded.type === "fail") return uploaded.value;
     if (ctx.isAborted()) return { success: false, cancelled: true, message: "已取消" };
+    if (ctx.isTimedOut()) return timedOutResult(ctx);
 
     ctx.emit("submit", "提交任务", 500, null);
     let submitPack;
     try {
         submitPack = await services.submitRun(ctx, {
             webappId: checked.webappId,
+            workflowId: checked.webappId,
+            resourceType: checked.resourceType,
             nodeInfoList,
             instanceType: opts?.instanceType,
             webhookUrl: opts?.webhookUrl,
         });
     } catch (error) {
+        if (ctx.isAborted() || isAbortLike(error)) return { success: false, cancelled: true, message: "已取消" };
+        if (ctx.isTimedOut()) return timedOutResult(ctx);
         return {
             success: false,
-            message: `提交失败: ${formatRhError({ status: error?.status, message: error?.message || String(error) })}`,
-            permissionDenied: isRhPermissionError({ status: error?.status, message: error?.message || String(error), rawBody: error?.rawBody }),
+            message: `提交失败: ${formatRhError({ status: error?.status, code: error?.code, message: error?.message || String(error) })}`,
+            ...(error?.status != null ? { status: error.status } : {}),
+            ...(error?.code != null ? { code: error.code } : {}),
+            permissionDenied: isRhPermissionError({ status: error?.status, code: error?.code, message: error?.message || String(error), rawBody: error?.rawBody }),
             taskId: undefined,
             detail: error,
         };
@@ -653,11 +908,21 @@ export async function runXlrhAiAppJob(opts, services) {
     if (!taskId) return { success: false, message: "提交成功但未返回 taskId", code: submitPack?.env?.code };
 
     const nodeErrors = parsePromptTips(submitPack?.promptTips);
+    ctx.taskId = taskId;
+    ctx.nodeErrors = nodeErrors;
+    if (ctx.isAborted()) {
+        // A submit response may arrive after the caller has already timed out or cancelled.
+        void cancelIfPossible(ctx, taskId);
+        return { success: false, cancelled: true, taskId, message: "已取消", nodeErrors };
+    }
+    if (ctx.isTimedOut()) {
+        await cancelIfPossible(ctx, taskId);
+        return timedOutResult(ctx, taskId, nodeErrors);
+    }
     if (nodeErrors.length > 0) warnings.push(...nodeErrors);
     else if (textOf(submitPack?.promptTips)) warnings.push(`promptTips: ${textOf(submitPack.promptTips)}`);
 
     const socketActiveRef = { current: false };
-    let closeSocket = () => {};
     const netWssUrl = textOf(submitPack?.netWssUrl);
     if (netWssUrl) {
         let nodeMap = {};
@@ -666,12 +931,10 @@ export async function runXlrhAiAppJob(opts, services) {
         } catch {
             nodeMap = {};
         }
-        closeSocket = attachProgressSocket(netWssUrl, nodeMap, ctx, socketActiveRef);
+        if (!ctx.isAborted() && !ctx.isTimedOut()) {
+            ctx.closeSocket = attachProgressSocket(netWssUrl, nodeMap, ctx, socketActiveRef);
+        }
     }
 
-    try {
-        return await resolveTaskResult(ctx, taskId, warnings, nodeErrors, submitPack);
-    } finally {
-        closeSocket();
-    }
+    return resolveTaskResult(ctx, taskId, warnings, nodeErrors, submitPack);
 }

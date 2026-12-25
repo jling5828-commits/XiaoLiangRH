@@ -155,8 +155,12 @@ async function putMaskWithBounds(imaging, payload, targetBounds, logTag) {
     try {
         await imaging.putLayerMask({ ...payload, targetBounds });
     } catch (err) {
-        console.warn(`${logTag} putLayerMask(targetBounds) fallback:`, err);
-        await imaging.putLayerMask(payload);
+        if (targetBounds && targetBounds.left === 0 && targetBounds.top === 0) {
+            console.warn(`${logTag} putLayerMask(targetBounds) fallback:`, err);
+            await imaging.putLayerMask(payload);
+            return;
+        }
+        throw err;
     }
 }
 
@@ -255,7 +259,7 @@ export function parsePlaceEdgeOpts(raw) {
         placeCreateMask: options.placeCreateMask === true,
         placeEdgeFeatherAuto: options.placeEdgeFeatherAuto === true,
         placeEdgeFeatherSubcanvasOnly: true,
-        placeKeepSelection: options.useSavedPlaceContext === true ? false : options.placeKeepSelection !== false,
+        placeKeepSelection: options.placeKeepSelection !== false,
     };
 }
 

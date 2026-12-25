@@ -65,7 +65,7 @@ function rpc(method, args = [], onProgress) {
     if (typeof onProgress === "function") state.progress.set(requestId, onProgress);
 
     const promise = new Promise((resolve, reject) => {
-        state.pending.set(requestId, { resolve, reject });
+        state.pending.set(requestId, { method, resolve, reject });
         try {
             postToHost({ id: requestId, method, args });
         } catch (error) {
@@ -213,7 +213,7 @@ const localFileSystem = {
         clearResultImageCache: "storage.clearResultImageCache",
         saveTextFile: "storage.saveTextFile",
     }),
-    getFileForOpening: (opts) => call("storage.getFileForOpening", opts?.types),
+    getFileForOpening: (opts) => call("storage.getFileForOpening", opts?.types, opts?.allowAll === true),
     createPersistentToken: (folder) => call("storage.createPersistentToken", folder?.token ?? folder),
     fileReadInFolder: (folderToken, fileName, format = "binary") => call("storage.fileReadInFolder", folderToken, fileName, format),
     openTextFile: (types) => call("storage.openTextFile", types || ["json"]),
@@ -224,6 +224,8 @@ export const storage = {
     formats: { binary: "binary", utf8: "utf8" },
     readSettings: () => call("storage.readSettings"),
     writeSettings: (content) => call("storage.writeSettings", content),
+    migrateSettingsSecrets: () => call("storage.migrateSettingsSecrets"),
+    writeSecureSettings: (bundle) => call("storage.writeSecureSettings", bundle),
     getManifestVersion: () => call("storage.getManifestVersion"),
     quarantineAndResetSettings: () => call("storage.quarantineAndResetSettings"),
 };
@@ -310,45 +312,75 @@ function bytesToBase64(bytes) {
 async function fetchDirect(url, opts = {}) {
     const timeoutRaw = Number(opts.timeoutMs);
     const controller = Number.isFinite(timeoutRaw) && timeoutRaw > 0 && typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), Math.max(1000, timeoutRaw)) : null;
-    let response;
+    let timedOut = false;
+    const timeoutId = controller ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, Math.max(1000, timeoutRaw)) : null;
+    const parentSignal = opts.signal;
+    const abortFromParent = () => controller?.abort();
+    if (controller && parentSignal) {
+        if (parentSignal.aborted) controller.abort();
+        else parentSignal.addEventListener("abort", abortFromParent, { once: true });
+    }
     try {
-        response = await fetch(url, {
+        const response = await fetch(url, {
             method: opts.method || "GET",
             headers: opts.headers || {},
             body: opts.body,
-            ...(controller ? { signal: controller.signal } : {}),
+            ...((controller?.signal || parentSignal) ? { signal: controller?.signal || parentSignal } : {}),
         });
-    } catch (error) {
-        if (error?.name === "AbortError") throw new Error("请求超时");
-        throw error;
-    } finally {
-        if (timeoutId) clearTimeout(timeoutId);
-    }
-
-    if (opts.returnBinary) {
-        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (opts.returnBinary) {
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            return {
+                ok: response.ok,
+                status: response.status,
+                statusText: response.statusText || "",
+                bodyBase64: bytesToBase64(bytes),
+                contentType: response.headers?.get?.("content-type") || "",
+            };
+        }
         return {
             ok: response.ok,
             status: response.status,
             statusText: response.statusText || "",
-            bodyBase64: bytesToBase64(bytes),
-            contentType: response.headers?.get?.("content-type") || "",
+            body: await response.text(),
         };
+    } catch (error) {
+        if (error?.name === "AbortError") throw new Error(timedOut ? "请求超时" : "已取消");
+        throw error;
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (parentSignal) parentSignal.removeEventListener("abort", abortFromParent);
     }
+}
 
-    return {
-        ok: response.ok,
-        status: response.status,
-        statusText: response.statusText || "",
-        body: await response.text(),
-    };
+export function fetchDirectFromWebView(url, opts = {}) {
+    return fetchDirect(url, opts);
 }
 
 export async function fetchProxy(url, opts = {}) {
     if (!hasHostEndpoint()) return fetchDirect(url, opts);
     const { method = "GET", headers = {}, body, returnBinary, timeoutMs } = opts;
     return call("network.fetch", url, { method, headers, body, returnBinary, timeoutMs });
+}
+
+export function fetchProxyCancellable(url, opts = {}) {
+    const { method = "GET", headers = {}, body, returnBinary, timeoutMs } = opts;
+    if (!hasHostEndpoint()) {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        return {
+            requestId: 0,
+            promise: fetchDirect(url, { method, headers, body, returnBinary, timeoutMs, signal: controller?.signal }),
+            cancel: () => controller?.abort(),
+        };
+    }
+    const { requestId, promise } = rpc("network.fetchCancellable", [url, { method, headers, body, returnBinary, timeoutMs }]);
+    return {
+        requestId,
+        promise,
+        cancel: () => call("network.fetchCancel", requestId).catch(() => {}),
+    };
 }
 
 function safeFormFieldName(value) {
@@ -385,12 +417,38 @@ function normalizeUploadPart(part) {
     };
 }
 
-async function postMultipartDirect(url, fields, files, headers) {
+async function postMultipartDirect(url, fields, files, headers, timeoutMs, parentSignal) {
+    if (parentSignal?.aborted) return { ok: false, status: 0, statusText: "已取消", body: "" };
     const formData = new FormData();
     appendTextFields(formData, fields);
     for (const part of files) appendBase64Blob(formData, part);
-    const response = await fetch(url, { method: "POST", body: formData, headers: multipartHeaders(headers) });
-    return { ok: response.ok, status: response.status, statusText: response.statusText || "", body: await response.text() };
+    const parsedTimeout = Number(timeoutMs);
+    const effectiveTimeout = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.max(1000, parsedTimeout) : 0;
+    const controller = effectiveTimeout > 0 && typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), effectiveTimeout) : null;
+    const abortFromParent = () => controller?.abort();
+    const signal = controller?.signal || parentSignal;
+    if (controller && parentSignal) parentSignal.addEventListener("abort", abortFromParent, { once: true });
+    try {
+        const fetchOpts = { method: "POST", body: formData, headers: multipartHeaders(headers) };
+        if (signal) fetchOpts.signal = signal;
+        const response = await fetch(url, fetchOpts);
+        const body = await response.text();
+        if (signal?.aborted) throw Object.assign(new Error("已取消"), { name: "AbortError" });
+        return { ok: response.ok, status: response.status, statusText: response.statusText || "", body };
+    } catch (error) {
+        const aborted = error?.name === "AbortError";
+        return {
+            ok: false,
+            status: 0,
+            statusText: parentSignal?.aborted ? "已取消"
+                : aborted && effectiveTimeout > 0 ? `上传超时（${Math.round(effectiveTimeout / 1000)}秒）` : (error?.message || String(error)),
+            body: "",
+        };
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (controller && parentSignal) parentSignal.removeEventListener("abort", abortFromParent);
+    }
 }
 
 export function fetchProxyFormData(
@@ -400,17 +458,19 @@ export function fetchProxyFormData(
     fileName = "image.png",
     mimeType = "image/png",
     extraHeaders,
-    fileFieldName
+    fileFieldName,
+    timeoutMs,
+    signal
 ) {
     const filePart = normalizeUploadPart({ field: fileFieldName, base64: fileBase64, fileName, mimeType });
-    if (!hasHostEndpoint()) return postMultipartDirect(url, formFields || {}, [filePart], extraHeaders || {});
-    return call("network.fetchFormData", url, formFields || {}, fileBase64, fileName, mimeType, extraHeaders || {}, filePart.field);
+    if (!hasHostEndpoint()) return postMultipartDirect(url, formFields || {}, [filePart], extraHeaders || {}, timeoutMs, signal);
+    return call("network.fetchFormData", url, formFields || {}, fileBase64, fileName, mimeType, extraHeaders || {}, filePart.field, timeoutMs);
 }
 
-export function fetchProxyFormDataMultiFiles(url, formFields, fileParts, extraHeaders) {
+export function fetchProxyFormDataMultiFiles(url, formFields, fileParts, extraHeaders, timeoutMs) {
     const parts = (Array.isArray(fileParts) ? fileParts : []).map(normalizeUploadPart).filter((part) => part.base64);
-    if (!hasHostEndpoint()) return postMultipartDirect(url, formFields || {}, parts, extraHeaders || {});
-    return call("network.fetchFormDataMultiFiles", url, formFields || {}, parts, extraHeaders || {});
+    if (!hasHostEndpoint()) return postMultipartDirect(url, formFields || {}, parts, extraHeaders || {}, timeoutMs);
+    return call("network.fetchFormDataMultiFiles", url, formFields || {}, parts, extraHeaders || {}, timeoutMs);
 }
 
 export function fetchProxyFormDataFromUploadSession(
@@ -420,7 +480,8 @@ export function fetchProxyFormDataFromUploadSession(
     fileName = "image.png",
     mimeType = "image/png",
     extraHeaders,
-    fileFieldName
+    fileFieldName,
+    timeoutMs
 ) {
     if (!hasHostEndpoint()) return Promise.reject(unavailableError("fetchProxyFormDataFromUploadSession"));
     return call(
@@ -431,7 +492,8 @@ export function fetchProxyFormDataFromUploadSession(
         fileName,
         mimeType,
         extraHeaders || {},
-        safeFormFieldName(fileFieldName)
+        safeFormFieldName(fileFieldName),
+        timeoutMs
     );
 }
 
@@ -478,6 +540,9 @@ export function runRunningHubAiAppInHost(payload, onProgress) {
 }
 
 export function cancelRunningHubAiAppRequest(requestId) {
+    if (state.pending.get(requestId)?.method !== "runninghub.runAiApp") return Promise.resolve({ ok: true });
+    // Release the original RPC and its progress listener even if host cleanup never replies.
+    resolveRpc({ id: requestId, result: { success: false, cancelled: true, message: "已取消" } });
     return call("runninghub.runAiAppCancel", requestId);
 }
 
@@ -488,11 +553,3 @@ export function subscribeUxProgress(requestId, fn) {
 }
 
 export const isInWebView = hasHostEndpoint;
-
-export function getAboutRuntimeInfo() {
-    return call("about.getRuntimeInfo");
-}
-
-export function getCachedThemeCssVariables() {
-    return call("theme.getCachedCssVariables");
-}

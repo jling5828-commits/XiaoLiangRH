@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import "./Operation.css";
 import {
@@ -424,8 +424,8 @@ function CompactRunRow({ run, exiting, onOpen, onCancelRun, onDismiss, onRetryPl
                         </div>
                     </div>
                     <div className={`status-sub ${model.showSub ? "visible" : ""}`}>{model.line2}</div>
-                    <span className="status-percent status-percent-bottom-right visible">{Math.round(model.progress || 0)}%</span>
-                    <ProgressTrack model={{ fillClass: model.fillClass, indeterminate: false, width: Math.min(100, model.progress || 0) }} />
+                    <span className="status-percent status-percent-bottom-right visible">{Math.round(clampPercent(model.progress))}%</span>
+                    <ProgressTrack model={{ fillClass: model.fillClass, indeterminate: false, width: clampPercent(model.progress) }} />
                     {showCorner ? (
                         <>
                             {model.pendingPlace && typeof onRetryPlace === "function" ? (
@@ -543,12 +543,22 @@ export function Operation({
           })
         : null;
 
+    const dismissTimersRef = useRef(new Map());
+
+    useEffect(() => () => {
+        for (const timer of dismissTimersRef.current.values()) clearTimeout(timer);
+        dismissTimersRef.current.clear();
+    }, []);
+
     const dismissCompactRun = (id) => {
+        if (dismissTimersRef.current.has(id)) return;
         setExitingId(id);
-        window.setTimeout(() => {
+        const timer = window.setTimeout(() => {
+            dismissTimersRef.current.delete(id);
             if (typeof onDismissRun === "function") onDismissRun(id);
-            setExitingId(null);
+            setExitingId((prev) => (prev === id ? null : prev));
         }, COMPACT_DISMISS_MS);
+        dismissTimersRef.current.set(id, timer);
     };
 
     return (

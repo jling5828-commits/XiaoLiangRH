@@ -1,5 +1,7 @@
 const SESSION_TTL_MS = 5 * 60 * 1000;
 const SESSION_BYTE_LIMIT = 120 * 1024 * 1024;
+const MAX_RETAINED_SESSIONS = 24;
+const MAX_RETAINED_TOTAL_BYTES = 400 * 1024 * 1024;
 
 const uploadSessions = new Map();
 let sweepCursor = 0;
@@ -69,6 +71,27 @@ function readRecord(id) {
     return uploadSessions.get(key) || null;
 }
 
+function enforceRetainedSessionCap(protectedId = null) {
+    let retainedCount = 0;
+    let retainedBytes = 0;
+    const retainedEntries = [];
+    for (const [id, record] of uploadSessions.entries()) {
+        if (!shouldKeepUntilManualRelease(record)) continue;
+        const size = record?.bytes?.length || 0;
+        retainedCount += 1;
+        retainedBytes += size;
+        retainedEntries.push([id, record, size]);
+    }
+    for (const [id, record, size] of retainedEntries) {
+        if (retainedCount <= MAX_RETAINED_SESSIONS && retainedBytes <= MAX_RETAINED_TOTAL_BYTES) break;
+        if (protectedId && id === protectedId) continue;
+        debugSessionPrune(id, record);
+        uploadSessions.delete(id);
+        retainedCount -= 1;
+        retainedBytes -= size;
+    }
+}
+
 export function putUploadSession(bytes, mimeType, meta = {}) {
     sweepExpiredSessions();
     assertBytes(bytes);
@@ -79,6 +102,7 @@ export function putUploadSession(bytes, mimeType, meta = {}) {
         meta: meta && typeof meta === "object" ? { ...meta } : {},
         createdAt: nowMs(),
     });
+    enforceRetainedSessionCap(id);
     return id;
 }
 

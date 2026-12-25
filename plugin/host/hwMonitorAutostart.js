@@ -57,7 +57,11 @@ async function openMonitorExecutable(pluginFolder) {
             hint: "EXE 文件不存在，可能被安全软件隔离或删除；请恢复白名单后重试",
         };
     }
-    await shell.openPath(exe.nativePath);
+    const openErr = await shell.openPath(exe.nativePath);
+    if (typeof openErr === "string" && openErr.trim()) {
+        console.warn("[XiaoLiangRH][hw-monitor] openPath 失败:", openErr);
+        return { ok: false, launched: false, error: openErr.trim() };
+    }
     console.info("[XiaoLiangRH][hw-monitor] 已请求启动 xiaoliang-rh-hw-monitor.exe");
     return { ok: true, launched: true };
 }

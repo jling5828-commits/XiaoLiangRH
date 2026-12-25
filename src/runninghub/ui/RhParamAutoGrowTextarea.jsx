@@ -133,8 +133,9 @@ function useAutoHeight(textareaRef, value, minHeightPx, maxHeightPx) {
     }, [fit, textareaRef]);
 
     useEffect(() => {
-        window.addEventListener("resize", fit);
-        return () => window.removeEventListener("resize", fit);
+        const onResize = () => fit(false);
+        window.addEventListener("resize", onResize);
+        return () => window.removeEventListener("resize", onResize);
     }, [fit]);
 
     useEffect(() => {

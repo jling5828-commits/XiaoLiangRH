@@ -79,9 +79,21 @@ function nestedLayersOf(layer) {
     return layer?.layers || layer?.children || null;
 }
 
+function resolveHostBatchPlay(app) {
+    try {
+        const photoshop = require("photoshop");
+        if (typeof photoshop?.action?.batchPlay === "function") return photoshop.action.batchPlay;
+    } catch (_) {
+        // Fallback when unit tests pass a mock app object.
+    }
+    return typeof app?.batchPlay === "function" ? app.batchPlay.bind(app) : null;
+}
+
 async function readTargetLayerBounds(app) {
     try {
-        const reply = await app.batchPlay(
+        const batchPlay = resolveHostBatchPlay(app);
+        if (!batchPlay) return null;
+        const reply = await batchPlay(
             [
                 {
                     _obj: "get",
@@ -218,11 +230,25 @@ function isSmartObjectLayer(layer) {
 
 export async function rasterizeLayerIfSmartObject(layer, batchPlay) {
     if (!layer || !isSmartObjectLayer(layer)) return;
-    try {
-        if (typeof layer.rasterize === "function") {
-            await layer.rasterize();
+    if (typeof layer.rasterize === "function") {
+        try {
+            let entireLayerType;
+            try {
+                entireLayerType = require("photoshop")?.constants?.RasterizeType?.ENTIRELAYER;
+            } catch (_) {
+                entireLayerType = undefined;
+            }
+            if (entireLayerType !== undefined) {
+                await layer.rasterize(entireLayerType);
+            } else {
+                await layer.rasterize();
+            }
             return;
+        } catch (domError) {
+            console.warn("[XiaoLiangRH upscale] DOM layer.rasterize failed, trying batchPlay fallback:", domError);
         }
+    }
+    try {
         if (batchPlay) {
             await batchPlay(
                 [{ _obj: "rasterizeLayer", _target: [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }] }],

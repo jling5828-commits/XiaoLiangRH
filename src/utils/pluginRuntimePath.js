@@ -13,20 +13,31 @@ function cleanChildFolderName(folderName) {
 function fileUrlToNativePath(value) {
     const raw = String(value || "").trim();
     if (!/^file:\/\//i.test(raw)) return raw;
-    let path = raw.replace(/^file:\/\/\/?/i, "").split(/[?#]/)[0];
-    try { path = decodeURIComponent(path); } catch (_) {}
-    if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
-    return path.replace(/\//g, "\\");
+    const withoutScheme = raw.slice(7).split(/[?#]/)[0];
+    let decoded = withoutScheme;
+    try { decoded = decodeURIComponent(withoutScheme); } catch (_) {}
+    if (/^\/[A-Za-z]:/.test(decoded)) {
+        return decoded.slice(1).replace(/\//g, "\\");
+    }
+    if (decoded.startsWith("/")) {
+        return decoded;
+    }
+    if (/^[A-Za-z]:/.test(decoded)) {
+        return decoded.replace(/\//g, "\\");
+    }
+    return `\\\\${decoded.replace(/\//g, "\\")}`;
 }
 
 function isNativePath(value) {
-    return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value);
+    return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\/.test(value) || /^\//.test(value);
 }
 
 function joinNativePath(rootPath, childName) {
     const root = String(rootPath || "").replace(/[\\/]+$/, "");
     const name = cleanChildFolderName(childName);
-    return root && name ? `${root}\\${name}` : "";
+    if (!root || !name) return "";
+    const sep = root.startsWith("/") && !root.startsWith("//") ? "/" : "\\";
+    return `${root}${sep}${name}`;
 }
 
 async function getPluginChildFolder(folderName) {
@@ -35,16 +46,21 @@ async function getPluginChildFolder(folderName) {
     const fs = require("uxp")?.storage?.localFileSystem;
     if (!fs || typeof fs.getPluginFolder !== "function") return null;
     const pluginFolder = await fs.getPluginFolder();
+    let existing = null;
     try {
-        const existing = await pluginFolder.getEntry(name);
-        if (existing?.isFile === false) return { pluginFolder, folder: existing };
+        existing = await pluginFolder.getEntry(name);
+    } catch (_) {
+        existing = null;
+    }
+    if (existing) {
+        if (existing.isFile === false) return { pluginFolder, folder: existing };
         throw new Error(`${name} is not a folder`);
-    } catch (_) {}
+    }
     try {
         return { pluginFolder, folder: await pluginFolder.createFolder(name) };
     } catch (error) {
-        const existing = await pluginFolder.getEntry(name);
-        if (existing?.isFile === false) return { pluginFolder, folder: existing };
+        const retryExisting = await pluginFolder.getEntry(name);
+        if (retryExisting?.isFile === false) return { pluginFolder, folder: retryExisting };
         throw error;
     }
 }

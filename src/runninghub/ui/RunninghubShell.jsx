@@ -3,7 +3,7 @@ import ReactDOM from "react-dom";
 import { createPortal } from "react-dom";
 import { usePersistedState } from "../../hooks/usePersistedState.js";
 import { useStatus } from "../../utils/StatusContext.jsx";
-import { readCompatLocalStorage, writeCompatLocalStorage } from "../../utils/storageKeyCompat.js";
+import { readCompatLocalStorage } from "../../utils/storageKeyCompat.js";
 import { ComfyShell } from "../../comfy/ComfyShell.jsx";
 import { ForgeShell } from "../../forge/ForgeShell.jsx";
 import { BananaShell } from "../../banana/BananaShell.jsx";
@@ -17,26 +17,22 @@ import {
     appendMissingRhBuiltinApps,
     computeAddOrUpdate,
     computeRemove,
-    createRhAppBundle,
-    mergeRhAppBundleKeepingLocal,
+    isDeprecatedRhAppId,
     mergeMissingRhBuiltinApps,
-    parseRhAppBundle,
     refreshRhSavedAppNamesFromApi,
+    removeDeprecatedRhSavedApps,
     savedAppsNeedsNameSyncFromApi,
-    syncRhBuiltinMigrationsToLocalStorage,
-    RH_DEFAULT_APP_BUNDLE_NAME,
-    RH_DEFAULT_APP_BUNDLE_APPLIED_KEY,
+    syncRhBuiltinAppsToLocalStorage,
     RH_SAVED_APPS_KEY,
 } from "../rhAppStorage.js";
 import { RH_APP_PRESETS_STORAGE_KEY } from "../rhPresetStorage.js";
 import { formatRhError } from "../rhErrorCodes.js";
-import { notifyPlaceEdgeFeatherChanged } from "../../utils/placeEdgeFeatherOpts.js";
 import {
     RESULT_WORKBENCH_RUNNINGHUB,
     migrateRunningHubResultFolderToImageCacheDefault,
 } from "../../utils/resultFolderTokens.js";
 
-syncRhBuiltinMigrationsToLocalStorage();
+syncRhBuiltinAppsToLocalStorage();
 import { SortableContainer, SortableElement, SortableHandle, arrayMove } from "react-sortable-hoc";
 
 function rhShellErrorMessage(error) {
@@ -51,71 +47,56 @@ function rhShellErrorMessage(error) {
 import "../../components/TopBar.css";
 import "../../components/WorkPanel/WorkPanel.css";
 import "../../components/Settings.css";
+import "../../components/shared/arch3Layout.css";
 import "./RunninghubShell.css";
 import { RhWorkPanel } from "./RhWorkPanel.jsx";
 import { RhAppearanceSettings } from "./RhAppearanceSettings.jsx";
 import { SettingsCard } from "../../components/settings/SettingsCard.jsx";
+import {
+    Arch3SettingsTabs,
+    IconSettingKey,
+    IconSettingPalette,
+    IconSettingSliders,
+} from "../../components/settings/Arch3SettingsTabs.jsx";
 import {
     SharedInteractionSettingsContent,
     SharedPersonalizationSettingsContent,
 } from "../../components/settings/SharedInteractionSettingsCard.jsx";
 import { ProductModeButton } from "../../components/ProductModeButton.jsx";
 import { rhFetchAccountStatus } from "../taskApi.js";
-import { webappIdToCanonicalString, fetchAiAppInputs } from "../appDemo.js";
-import { RH_DEFAULT_BASE_URL } from "../constants.js";
+import { webappIdToCanonicalString } from "../appDemo.js";
+import { fetchRhResourceInputs } from "../rhResourceDefinition.js";
+import {
+    RH_DEFAULT_BASE_URL,
+    RH_INTERNATIONAL_BASE_URL,
+    rhBaseUrlFromInput,
+    rhBaseUrlFromSavedApp,
+    rhSiteFromBaseUrl,
+    rhSiteLabelFromBaseUrl,
+} from "../rhBaseUrl.js";
 import { formatRhAppDisplayLabel, requestCloseRhAppDropdowns, useDropdownPosition, RH_APP_MENU_MAX_HEIGHT_PX, RH_CLOSE_APP_DROPDOWNS_EVENT, RH_DROPDOWN_OUTSIDE_EVENTS } from "./runninghubDropdownUtils.js";
 import { useRhApiKey } from "../hooks/useRhApiKey.js";
 import { RhApiKeySettingsBlock } from "./RhApiKeySettingsBlock.jsx";
 import { IconRhGlyph } from "../../components/ProductSwitcherMenu.jsx";
-import { isInWebView, shell as bridgeShell, storage as bridgeStorage } from "../../bridge/uxpBridge.js";
+import { isInWebView, shell as bridgeShell } from "../../bridge/uxpBridge.js";
+import { safeOpenExternal } from "../../utils/safeOpenExternal.js";
 import { DEFAULT_FAIL_SOUND, DEFAULT_SUCCESS_SOUND, listSoundFiles, openSoundFolder } from "../../utils/playSound.js";
 import {
     RH_PS_CAPTURE_UPLOAD_FORMAT,
     RH_UPLOAD_DEFAULT_LONG_EDGE,
 } from "./xlrhRhWorkPanelLogic.js";
 
-const uxpStorage = require("uxp").storage;
 const uxpShell = require("uxp").shell;
-const uxpFs = uxpStorage.localFileSystem;
-const uxpFormats = uxpStorage.formats;
+const { RH_RESOURCE_WORKFLOW, normalizeRhResourceType, rhResourceTypeFromInput } = require("../rhResourceType.js");
 
 const ACCOUNT_CACHE_MS = 60 * 1000;
-const RH_DEFAULT_OPACITY = 0.25;
-const RH_DEFAULT_BLUR = 0;
-const RH_OLD_DEFAULT_OPACITY = 1;
-const RH_OLD_DEFAULT_BLUR = 19;
-const RH_APPEARANCE_DEFAULTS_MIGRATED_KEY = "rh_appearance_defaults_v2";
-const RH_SOUND_DEFAULTS_MIGRATED_KEY = "rh_sound_defaults_v2";
-const RH_UPLOAD_LONG_EDGE_DEFAULT_MIGRATED_KEY = "rh_image_long_edge_default_original_v1";
-const RH_EDGE_FEATHER_DEFAULT_MIGRATED_KEY = "xlrh_place_edge_feather_default_off_v1";
-const RH_LEGACY_UPLOAD_LONG_EDGE = 2048;
-const RH_LEGACY_SUCCESS_SOUND = "小梁图修好了.mp3";
-const RH_LEGACY_FAIL_SOUND = "做咩啊.mp3";
+const RH_DEFAULT_OPACITY = 0.9;
+const RH_DEFAULT_BLUR = 5;
+const RH_GLASS_DEFAULT_MIGRATION_KEY = "xlrh_glass_default_90_5_v1";
 const DEFAULT_RH_SETTINGS_CARD_ORDER = ["config", "interaction", "personalization"];
 const RH_SETTINGS_CARD_IDS = ["config", "interaction", "personalization"];
-const LEGACY_RH_SETTINGS_CARD_ORDER = ["appearance", "account", "config"];
-const RH_CARD_ORDER_APPEARANCE_BOTTOM_FLAG = "rh_card_order_appearance_bottom_applied";
 
 const TOPBAR_HEIGHT_RH = 46;
-
-function migrateRhAppearanceDefaults() {
-    try {
-        if (readCompatLocalStorage(RH_APPEARANCE_DEFAULTS_MIGRATED_KEY) === "1") return;
-        const opacityRaw = readCompatLocalStorage("rh_opacity");
-        const blurRaw = readCompatLocalStorage("rh_blur");
-        if (opacityRaw == null || Number(opacityRaw) === RH_OLD_DEFAULT_OPACITY) {
-            writeCompatLocalStorage("rh_opacity", JSON.stringify(RH_DEFAULT_OPACITY));
-        }
-        if (blurRaw == null || Number(blurRaw) === RH_OLD_DEFAULT_BLUR) {
-            writeCompatLocalStorage("rh_blur", JSON.stringify(RH_DEFAULT_BLUR));
-        }
-        writeCompatLocalStorage(RH_APPEARANCE_DEFAULTS_MIGRATED_KEY, "1");
-    } catch (_) {
-        /* keep stored appearance unchanged if localStorage is unavailable */
-    }
-}
-
-migrateRhAppearanceDefaults();
 
 function formatRhTopBarDateTime(ts) {
     if (!ts) return "—";
@@ -162,7 +143,10 @@ const IconHelp = () => (
     </svg>
 );
 
-const RUNNINGHUB_API_KEY_URL = "https://www.runninghub.cn/enterprise-api/sharedApi";
+function runningHubApiKeyUrl(baseUrl) {
+    const root = baseUrl === RH_INTERNATIONAL_BASE_URL ? RH_INTERNATIONAL_BASE_URL : "https://www.runninghub.cn";
+    return `${root}/enterprise-api/sharedApi`;
+}
 
 function RhTopBar({
     isSettingsOpen,
@@ -174,6 +158,7 @@ function RhTopBar({
     onToggleDuckDecode,
     accountStatus,
     currentKey,
+    baseUrl,
     isActiveProduct,
     onPopupOpenFetchAccount,
 }) {
@@ -181,21 +166,20 @@ function RhTopBar({
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [refreshKey, setRefreshKey] = useState(0);
     const [showHelpPopup, setShowHelpPopup] = useState(false);
-    const [rhHistory, setRhHistory] = usePersistedState("rh_topbar_history", []);
+    const [showBalancePopover, setShowBalancePopover] = useState(false);
+    const balanceInfoRef = useRef(null);
+    const [balancePopoverPos, setBalancePopoverPos] = useState({ left: 16, top: 64 });
+    const apiKeyUrl = runningHubApiKeyUrl(baseUrl);
 
     useEffect(() => {
-        const h = (e) => {
-            if (e.detail?.taskSource === "runninghub") {
-                setRhHistory((prev) => {
-                    const next = [{ timestamp: Date.now(), ...e.detail }];
-                    while (next.length > 20) next.pop();
-                    return next;
-                });
-            }
+        if (!showBalancePopover) return undefined;
+        const close = (e) => {
+            if (balanceInfoRef.current?.contains(e.target)) return;
+            setShowBalancePopover(false);
         };
-        window.addEventListener("xlrh-task-finished", h);
-        return () => window.removeEventListener("xlrh-task-finished", h);
-    }, []);
+        document.addEventListener("mousedown", close);
+        return () => document.removeEventListener("mousedown", close);
+    }, [showBalancePopover]);
 
     const handleRefresh = useCallback(async () => {
         if (!currentKey && typeof onRefreshApps !== "function" && typeof onRefreshDefinition !== "function") {
@@ -209,11 +193,15 @@ function RhTopBar({
             if (typeof onRefreshApps === "function") {
                 await onRefreshApps();
             }
+        } catch (error) {
+            console.warn("[RhTopBar] handleRefresh failed:", error);
         } finally {
             try {
                 if (typeof onRefreshDefinition === "function") {
                     await onRefreshDefinition();
                 }
+            } catch (error) {
+                console.warn("[RhTopBar] onRefreshDefinition failed:", error);
             } finally {
                 setIsRefreshing(false);
             }
@@ -229,37 +217,113 @@ function RhTopBar({
 
     const handleOpenApiKeyUrl = useCallback(async (event) => {
         event.preventDefault();
+        if (isInWebView() || typeof uxpShell.openExternal === "function") {
+            await safeOpenExternal(apiKeyUrl, { pushStatus });
+            return;
+        }
         try {
-            if (isInWebView()) await bridgeShell.openExternal(RUNNINGHUB_API_KEY_URL);
-            else if (typeof uxpShell.openExternal === "function") await uxpShell.openExternal(RUNNINGHUB_API_KEY_URL);
-            else await uxpShell.openPath(RUNNINGHUB_API_KEY_URL);
+            const res = await uxpShell.openPath(apiKeyUrl);
+            if (typeof res === "string" && res.trim()) throw new Error(res.trim());
         } catch (err) {
             const msg = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
-            pushStatus(`打开链接失败：${msg || RUNNINGHUB_API_KEY_URL}`, 5000);
+            pushStatus(`打开链接失败：${msg || apiKeyUrl}`, 5000);
         }
-    }, [pushStatus]);
+    }, [apiKeyUrl, pushStatus]);
 
+    const balancePoint = accountStatus?.remainPoint || "-";
     const balanceMoney = accountStatus?.remainMoney || "-";
     const balanceCoins = accountStatus?.remainCoins || "-";
-    const showBalance = !accountStatus?.loading || balanceMoney !== "-" || balanceCoins !== "-" || !!accountStatus?.error;
+    const hasPoint = balancePoint !== "-";
+    const hasMoney = balanceMoney !== "-";
+    const hasCoins = balanceCoins !== "-";
+    const parseMetricNum = (val) => {
+        const n = Number.parseFloat(String(val || "").replace(/[,\s]/g, ""));
+        return Number.isFinite(n) ? n : 0;
+    };
+    const formatCompactPoint = (val) => {
+        if (!val || val === "-") return "-";
+        const n = parseMetricNum(val);
+        if (!Number.isFinite(n)) return val;
+        return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/\.?0+$/, "");
+    };
+    const displayPoint = hasPoint ? formatCompactPoint(balancePoint) : "0";
+    const displayMoney = hasMoney ? balanceMoney : "0";
+    const displayCoins = hasCoins ? balanceCoins : "0";
+    const showBalance = Boolean(accountStatus) && (!accountStatus.loading || hasPoint || hasMoney || hasCoins || !!accountStatus.error);
+    const balanceTooltip = [
+        `余额 ${displayMoney}${hasMoney && accountStatus?.currency ? ` ${accountStatus.currency}` : ""}`,
+        `积分 ${hasPoint ? balancePoint : "0"}`,
+        `RH币 ${displayCoins}`,
+        accountStatus?.apiType ? `通道 ${accountStatus.apiType}` : "",
+        "点击查看明细",
+    ].filter(Boolean).join(" · ");
+    const toggleBalancePopover = () => {
+        if (!showBalance) return;
+        const rect = balanceInfoRef.current?.getBoundingClientRect?.();
+        if (rect) {
+            setBalancePopoverPos({
+                left: Math.max(8, Math.min(rect.left, window.innerWidth - 196)),
+                top: rect.bottom + 6,
+            });
+        }
+        setShowBalancePopover((v) => !v);
+    };
 
     return (
         <>
         <div className="rh-balance-bar">
             <div className="rh-balance-content">
                 <img src="icons/eye.png" className="rh-balance-icon" alt="" />
-                <div className="rh-balance-info">
-                    {accountStatus?.loading && !showBalance && <span className="rh-balance-loading">加载中...</span>}
-                    {showBalance ? (
+                <div
+                    ref={balanceInfoRef}
+                    className={`rh-balance-info ${showBalance ? "is-clickable" : ""}`}
+                    title={balanceTooltip}
+                    onClick={toggleBalancePopover}
+                >
+                    {accountStatus?.loading && !showBalance ? (
+                        <span className="rh-balance-loading">加载中...</span>
+                    ) : showBalance ? (
                         <>
-                            <span className="rh-balance-item">余额 <span className="rh-balance-value">{balanceMoney}</span></span>
-                            <span className="rh-balance-item">RH币 <span className="rh-balance-value">{balanceCoins}</span></span>
+                            <span className="rh-balance-item">
+                                余额 <span className="rh-balance-value">{hasMoney || hasPoint || hasCoins ? displayMoney : "-"}</span>
+                            </span>
+                            <span className="rh-balance-item rh-balance-item-pair">
+                                <span className="rh-balance-pair-cell">积分 <span className="rh-balance-value">{hasMoney || hasPoint || hasCoins ? displayPoint : "-"}</span></span>
+                                <span className="rh-balance-pair-cell">RH币 <span className="rh-balance-value">{hasMoney || hasPoint || hasCoins ? displayCoins : "-"}</span></span>
+                            </span>
                         </>
                     ) : (
                         <span className="rh-balance-empty">点击刷新</span>
                     )}
                 </div>
             </div>
+            {showBalancePopover && typeof document !== "undefined" && document.body && ReactDOM.createPortal(
+                <div
+                    className="rh-balance-popover"
+                    style={{ left: `${balancePopoverPos.left}px`, top: `${balancePopoverPos.top}px` }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                >
+                    <div className="rh-balance-popover-row">
+                        <span className="rh-balance-popover-label">积分</span>
+                        <span className="rh-balance-popover-val">{balancePoint}</span>
+                    </div>
+                    <div className="rh-balance-popover-row">
+                        <span className="rh-balance-popover-label">余额</span>
+                        <span className="rh-balance-popover-val">{balanceMoney}{hasMoney && accountStatus?.currency ? ` ${accountStatus.currency}` : ""}</span>
+                    </div>
+                    <div className="rh-balance-popover-row">
+                        <span className="rh-balance-popover-label">RH币</span>
+                        <span className="rh-balance-popover-val">{balanceCoins}</span>
+                    </div>
+                    {accountStatus?.apiType && (
+                        <div className="rh-balance-popover-row">
+                            <span className="rh-balance-popover-label">通道</span>
+                            <span className="rh-balance-popover-val">{accountStatus.apiType}</span>
+                        </div>
+                    )}
+                </div>,
+                document.body
+            )}
             <div className="rh-balance-bar-right">
                 <button
                     type="button"
@@ -291,7 +355,7 @@ function RhTopBar({
                             <ol className="rh-help-list">
                                 <li>
                                     <span>在设置点击跳转按钮并填写 RunningHub API Key。</span>
-                                    <button type="button" className="rh-help-link" onClick={handleOpenApiKeyUrl}>{RUNNINGHUB_API_KEY_URL}</button>
+                                    <button type="button" className="rh-help-link" onClick={handleOpenApiKeyUrl}>{apiKeyUrl}</button>
                                 </li>
                                 <li>选择或添加需要调用的 AI 应用。</li>
                                 <li>点击捕获图像，调整参数设置，等待 2~3 分钟回图。</li>
@@ -316,6 +380,9 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
     const [dragOverAppId, setDragOverAppId] = useState(null);
     const containerRef = useRef(null);
     const itemsRef = useRef({});
+    const justDraggedRef = useRef(false);
+    const dragStartPosRef = useRef(null);
+    const clearDraggedTimerRef = useRef(null);
     const isVisible = isOpen || isClosing;
     const dropdownStyle = useDropdownPosition(containerRef, isVisible, false, RH_APP_MENU_MAX_HEIGHT_PX);
 
@@ -354,7 +421,13 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
             resetSortState();
         };
         window.addEventListener(RH_CLOSE_APP_DROPDOWNS_EVENT, h);
-        return () => window.removeEventListener(RH_CLOSE_APP_DROPDOWNS_EVENT, h);
+        return () => {
+            window.removeEventListener(RH_CLOSE_APP_DROPDOWNS_EVENT, h);
+            if (clearDraggedTimerRef.current) {
+                clearTimeout(clearDraggedTimerRef.current);
+                clearDraggedTimerRef.current = null;
+            }
+        };
     }, []);
 
     useEffect(() => {
@@ -373,6 +446,11 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
 
         const handleMouseMove = (e) => {
             if (!isSorting || !draggedAppId) return;
+
+            const startPos = dragStartPosRef.current;
+            if (!startPos || Math.abs(e.clientX - startPos.x) > 3 || Math.abs(e.clientY - startPos.y) > 3) {
+                justDraggedRef.current = true;
+            }
 
             if (animationFrameId) {
                 cancelAnimationFrame(animationFrameId);
@@ -395,6 +473,7 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
                 }
 
                 if (foundTarget && foundTarget !== draggedAppId && foundTarget !== lastTargetAppId) {
+                    justDraggedRef.current = true;
                     handleReorder(draggedAppId, foundTarget);
                     lastTargetAppId = foundTarget;
                 }
@@ -406,6 +485,14 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
                 cancelAnimationFrame(animationFrameId);
             }
             lastTargetAppId = null;
+            dragStartPosRef.current = null;
+            if (justDraggedRef.current) {
+                if (clearDraggedTimerRef.current) clearTimeout(clearDraggedTimerRef.current);
+                clearDraggedTimerRef.current = setTimeout(() => {
+                    justDraggedRef.current = false;
+                    clearDraggedTimerRef.current = null;
+                }, 0);
+            }
             resetSortState();
         };
 
@@ -466,11 +553,19 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
                 const appName = app?.name || "未命名应用";
                 const appId = opt.id;
                 const coverUrl = app?.coverUrl;
+                const appSite = app ? rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(app)) : "";
+                const appSiteLabel = app ? rhSiteLabelFromBaseUrl(rhBaseUrlFromSavedApp(app)) : "";
                 
                 const handleMouseDown = (e) => {
                     if (e.target.closest(".rh-app-card-delete")) return;
                     e.preventDefault();
                     e.stopPropagation();
+                    if (clearDraggedTimerRef.current) {
+                        clearTimeout(clearDraggedTimerRef.current);
+                        clearDraggedTimerRef.current = null;
+                    }
+                    justDraggedRef.current = false;
+                    dragStartPosRef.current = { x: e.clientX, y: e.clientY };
                     setIsSorting(true);
                     setDraggedAppId(opt.id);
                 };
@@ -481,15 +576,22 @@ function RhAppSelect({ options, value, onChange, placeholder, disabled = false, 
                         ref={(el) => { itemsRef.current[opt.id] = el; }}
                         className={`rh-app-select-item rh-app-select-item-card ${value === opt.id ? "selected" : ""} ${isSorting ? "sorting" : ""} ${draggedAppId === opt.id ? "dragging" : ""}`}
                         onClick={() => {
-                            if (!isSorting) {
-                                onChange(opt.id);
-                                setIsClosing(true);
-                            }
+                            if (justDraggedRef.current || isSorting) return;
+                            onChange(opt.id);
+                            setIsClosing(true);
                         }}
                         onMouseDown={handleMouseDown}
                     >
                         <div className="rh-app-card-thumbnail">
-                            {coverUrl ? (
+                            {appSiteLabel ? (
+                                <span
+                                    className={`rh-work-app-site-badge ${appSite === "ai" ? "is-international" : "is-domestic"}`}
+                                    title={appSite === "ai" ? "来自 RunningHub 国际站" : "来自 RunningHub 国内站"}
+                                >
+                                    {appSiteLabel}
+                                </span>
+                            ) : null}
+                             {coverUrl ? (
                                 <img 
                                     src={coverUrl} 
                                     alt={appName} 
@@ -563,11 +665,14 @@ function RhSettingsPlaceholder({
     onRefreshAccount,
     savedApps,
     setSavedApps,
-    apiKey,
     apiKeys,
     apiKeyMode,
+    apiKeySite,
     setApiKeyForMode,
     setApiKeyMode,
+    setApiKeySite,
+    getApiKeyForBaseUrl,
+    hasAnyApiKey,
     webappId,
     setWebappId,
     orderedIds,
@@ -612,9 +717,6 @@ function RhSettingsPlaceholder({
     setTextColor,
 }) {
     const [showAddAppPopup, setShowAddAppPopup] = useState(false);
-    const [showExportBundlePopup, setShowExportBundlePopup] = useState(false);
-    const [exportBundleName, setExportBundleName] = useState(RH_DEFAULT_APP_BUNDLE_NAME);
-    const [exportingBundle, setExportingBundle] = useState(false);
     const [rhSettingsCardListSorting, setRhSettingsCardListSorting] = useState(false);
     const [newAppInput, setNewAppInput] = useState("");
     const [addingApp, setAddingApp] = useState(false);
@@ -625,12 +727,11 @@ function RhSettingsPlaceholder({
         }
     }, [pushStatus]);
 
-    const currentKey = (apiKey || "").trim();
-    const keyValid = !!currentKey && !accountStatus?.error && !accountStatus?.loading;
+    const keyValid = !!hasAnyApiKey;
     const validSavedApps = Array.isArray(savedApps) ? savedApps : [];
 
     const appOptions = [
-        { id: "__add_app__", label: "+ 添加应用" },
+        { id: "__add_app__", label: "+ 添加 AI 应用 / 工作流" },
         ...validSavedApps.reduce((acc, a) => {
             if (!acc.some(item => item.id === a.webappId)) {
                 acc.push({ id: a.webappId, label: formatRhAppDisplayLabel(a.name, a.webappId) });
@@ -644,305 +745,212 @@ function RhSettingsPlaceholder({
         if (id === "__add_app__") {
             setShowAddAppPopup(true);
         } else {
+            const selectedApp = validSavedApps.find((app) => String(app?.webappId || "") === String(id || ""));
+            const selectedSite = selectedApp
+                ? rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(selectedApp))
+                : "";
+            if (selectedSite) setApiKeySite(selectedSite);
             setWebappId(id || "");
         }
-    }, [setWebappId]);
+    }, [setApiKeySite, setWebappId, validSavedApps]);
+
+    const savedAppsRef = useRef(validSavedApps);
+    const webappIdRef = useRef(webappId);
+    savedAppsRef.current = validSavedApps;
+    webappIdRef.current = webappId;
 
     const handleDeleteApp = useCallback((appId) => {
-        setSavedApps((prev) => {
-            const next = computeRemove(prev, appId);
-            setWebappId((wid) => (String(wid) === String(appId) ? next[0]?.webappId ?? "" : wid));
-            return next;
-        });
+        const next = computeRemove(savedAppsRef.current, appId);
+        const removingCurrent = String(webappIdRef.current) === String(appId);
+        const nextApp = removingCurrent ? next[0] : null;
+        const nextSite = nextApp ? rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(nextApp)) : "";
+        setSavedApps((prev) => computeRemove(prev, appId));
+        if (removingCurrent) {
+            setWebappId(nextApp?.webappId ?? "");
+            if (nextSite) setApiKeySite(nextSite);
+        }
         pushStatus("已移除", 2500);
-    }, [setSavedApps, setWebappId, pushStatus]);
+    }, [setApiKeySite, setSavedApps, setWebappId, pushStatus]);
 
     const handleSaveApp = useCallback(async () => {
         const raw = String(newAppInput || "").trim();
         if (!raw) {
-            pushStatus("请输入应用 ID 或完整链接", 4000);
+            pushStatus("请输入 AI 应用 / 工作流 ID 或完整链接", 4000);
+            return false;
+        }
+        const preferredBaseUrl = apiKeySite === "ai" ? RH_INTERNATIONAL_BASE_URL : RH_DEFAULT_BASE_URL;
+        const baseResolution = rhBaseUrlFromInput(raw, preferredBaseUrl);
+        if (!baseResolution.ok) {
+            pushStatus(`添加失败：${baseResolution.message}`, 6000);
             return false;
         }
         const id = webappIdToCanonicalString(raw);
         if (!id) {
-            pushStatus("无法解析应用 ID", 4000);
+            pushStatus("无法解析 AI 应用 / 工作流 ID", 4000);
             return false;
         }
-        if (!currentKey) {
-            pushStatus("请先选择有效的 API Key", 4000);
+        const targetKey = typeof getApiKeyForBaseUrl === "function"
+            ? String(getApiKeyForBaseUrl(baseResolution.value) || "").trim()
+            : "";
+        if (!targetKey) {
+            const siteLabel = baseResolution.value === RH_INTERNATIONAL_BASE_URL ? "国际站（runninghub.ai）" : "国内站（runninghub.cn）";
+            const modeLabel = apiKeyMode === "consumer" ? "消费级-会员" : "企业级-共享";
+            pushStatus(`请先在设置中填写${siteLabel}的${modeLabel} API Key`, 5500);
             return false;
         }
         setAddingApp(true);
         try {
-            const def = await fetchAiAppInputs(RH_DEFAULT_BASE_URL, currentKey, id, {});
-            const name = (def && def.name) ? String(def.name).trim() : "未命名应用";
-            setSavedApps((prev) => computeAddOrUpdate(prev, id, name, def?.coverUrl, def?.iconUrl, def?.inputs));
+            const resourceTypeHint = rhResourceTypeFromInput(raw);
+            const def = await fetchRhResourceInputs(baseResolution.value, targetKey, id, { resourceType: resourceTypeHint });
+            const isWorkflow = def?.resourceType === RH_RESOURCE_WORKFLOW;
+            const name = (def && def.name) ? String(def.name).trim() : (isWorkflow ? `工作流 ${id}` : "未命名应用");
+            setSavedApps((prev) => computeAddOrUpdate(prev, id, name, def?.coverUrl, def?.iconUrl, def?.inputs, def?.resourceType, baseResolution.value));
+            const selectedSite = rhSiteFromBaseUrl(baseResolution.value);
+            if (selectedSite) setApiKeySite(selectedSite);
             setWebappId(id);
             setNewAppInput("");
             setShowAddAppPopup(false);
-            pushStatus(def?.coverUrl ? `已添加应用并获取封面：${name}` : `已添加应用：${name}`, 3500);
+            pushStatus(isWorkflow ? `已添加工作流：${name}` : (def?.coverUrl ? `已添加应用并获取封面：${name}` : `已添加应用：${name}`), 3500);
             return true;
         } catch (e) {
             const msg = rhShellErrorMessage(e);
-            pushStatus(`添加失败：${msg}`, 6000);
+            const siteLabel = baseResolution.value === RH_INTERNATIONAL_BASE_URL ? "国际站" : "国内站";
+            pushStatus(`添加失败（${siteLabel}）：${msg}。请确认 Key 与应用属于同一站点`, 7000);
             return false;
         } finally {
             setAddingApp(false);
         }
-    }, [newAppInput, currentKey, setSavedApps, setWebappId, pushStatus]);
+    }, [apiKeyMode, apiKeySite, getApiKeyForBaseUrl, newAppInput, setApiKeySite, setSavedApps, setWebappId, pushStatus]);
 
-    const handleImportAppBundle = useCallback(async () => {
-        try {
-            pushStatus("正在选择集合包...", 0);
-            let raw = "";
-            if (isInWebView()) {
-                const picked = await bridgeStorage.localFileSystem.openTextFile(["json"]);
-                if (!picked) return;
-                raw = picked.text || "";
-            } else {
-                const file = await uxpFs.getFileForOpening({
-                    types: ["json"],
-                    allowMultiple: false,
-                });
-                if (!file) return;
-                raw = await file.read({ format: uxpFormats.utf8 });
-            }
-            pushStatus("正在导入集合包...", 0);
-            const apps = parseRhAppBundle(raw);
-            let mergedApps = apps;
-            setSavedApps((prev) => {
-                mergedApps = mergeRhAppBundleKeepingLocal(prev, apps);
-                return mergedApps;
-            });
-            setWebappId(apps[0]?.webappId || mergedApps[0]?.webappId || "");
-            pushStatus(`已导入 ${apps.length} 个 AI 应用，保留 ${Math.max(0, mergedApps.length - apps.length)} 个本地应用`, 4000);
-            if (currentKey) {
-                refreshRhSavedAppNamesFromApi(currentKey, mergedApps, setSavedApps).then((r) => {
-                    pushStatus(`封面获取完成：${r.coverOk || 0} 张，应用 ${r.ok} 个${r.fail ? `，${r.fail} 个失败` : ""}`, r.fail ? 5500 : 4000);
-                }).catch(() => {});
-            }
-        } catch (e) {
-            const msg = e && typeof e === "object" && "message" in e ? e.message : String(e);
-            if (!/cancel/i.test(msg)) pushStatus(`导入失败：${msg}`, 6000);
-        }
-    }, [setSavedApps, setWebappId, pushStatus, currentKey]);
-
-    const handleExportAppBundle = useCallback(async () => {
-        if (exportingBundle) return;
-        const bundleName = String(exportBundleName || "").trim() || RH_DEFAULT_APP_BUNDLE_NAME;
-        const fileName = `${bundleName.replace(/\.json$/i, "")}.json`;
-        const bundle = createRhAppBundle(validSavedApps, bundleName);
-        const content = JSON.stringify(bundle, null, 2);
-        setExportingBundle(true);
-        try {
-            if (isInWebView()) {
-                const res = await bridgeStorage.localFileSystem.saveTextFile(fileName, content);
-                if (!res) return;
-            } else {
-                const file = await uxpFs.getFileForSaving(fileName, { types: ["json"] });
-                if (!file) return;
-                await file.write(content, { format: uxpFormats.utf8 });
-            }
-            setShowExportBundlePopup(false);
-            setExportBundleName(RH_DEFAULT_APP_BUNDLE_NAME);
-            pushStatus(`已导出 ${bundle.apps.length} 个 AI 应用`, 4000);
-        } catch (e) {
-            const msg = e && typeof e === "object" && "message" in e ? e.message : String(e);
-            if (!/cancel/i.test(msg)) pushStatus(`导出失败：${msg}`, 6000);
-        } finally {
-            setExportingBundle(false);
-        }
-    }, [exportBundleName, validSavedApps, pushStatus, exportingBundle]);
-
-    return (
-        <div className="rh-settings-wrap settings-container">
-            <SortableSettingsList
-                onSortStart={() => setRhSettingsCardListSorting(true)}
-                onSortEnd={(sort) => {
-                    setRhSettingsCardListSorting(false);
-                    onSortEnd(sort);
-                }}
-                className={rhSettingsCardListSorting ? "sortable-card-list--sorting" : undefined}
-                useDragHandle
-                transitionDuration={280}
-                distance={5}
-                axis="y"
-                lockAxis="y"
-                disableAutoscroll
-            >
-                {orderedIds.map((cardId, index) => {
-                    const cfg = cardConfig[cardId] || { icon: "?", title: cardId, cardClass: "" };
-                    if (cardId === "interaction") {
-                        return (
-                            <SortableSettingsCard key={cardId} index={index}>
-                                <SettingsCard
-                                    cardClass={cfg.cardClass}
-                                    icon={cfg.icon}
-                                    title={cfg.title}
-                                    defaultOpen={true}
-                                    dragHandle={<SettingsDragHandle icon={cfg.icon} />}
-                                >
-                                    <SharedInteractionSettingsContent
-                                        pushStatus={pushStatus}
-                                        workbenchId={RESULT_WORKBENCH_RUNNINGHUB}
-                                        rhAutoReturnEnabled={rhAutoReturnEnabled}
-                                        setRhAutoReturnEnabled={setRhAutoReturnEnabled}
-                                        concurrentReturnGroupEnabled={concurrentReturnGroupEnabled}
-                                        setConcurrentReturnGroupEnabled={setConcurrentReturnGroupEnabled}
-                                        uploadLongEdgeMax={uploadLongEdgeMax}
-                                        setUploadLongEdgeMax={setUploadLongEdgeMax}
-                                        uploadImageFormat={uploadImageFormat}
-                                        setUploadImageFormat={setUploadImageFormat}
-                                        soundMuted={soundMuted}
-                                        setSoundMuted={setSoundMuted}
-                                        soundFileOptions={soundFileOptions}
-                                        successSoundFile={successSoundFile}
-                                        setSuccessSoundFile={setSuccessSoundFile}
-                                        failSoundFile={failSoundFile}
-                                        setFailSoundFile={setFailSoundFile}
-                                        onOpenSoundFolder={onOpenSoundFolder}
-                                        onRefreshSoundFiles={onRefreshSoundFiles}
-                                    />
-                                </SettingsCard>
-                            </SortableSettingsCard>
-                        );
-                    }
-                    if (cardId === "personalization") {
-                        return (
-                            <SortableSettingsCard key={cardId} index={index}>
-                                <SettingsCard
-                                    cardClass={cfg.cardClass}
-                                    icon={cfg.icon}
-                                    title={cfg.title}
-                                    defaultOpen={true}
-                                    dragHandle={<SettingsDragHandle icon={cfg.icon} />}
-                                >
-                                    <SharedPersonalizationSettingsContent
-                                        themeMode={themeMode}
-                                        setThemeMode={setThemeMode}
-                                        themeColorStart={themeColorStart}
-                                        setThemeColorStart={setThemeColorStart}
-                                        themeColorEnd={themeColorEnd}
-                                        setThemeColorEnd={setThemeColorEnd}
-                                        opacity={opacity}
-                                        setOpacity={setOpacity}
-                                        blur={blur}
-                                        setBlur={setBlur}
-                                        customBgEnabled={customBgEnabled}
-                                        setCustomBgEnabled={setCustomBgEnabled}
-                                        customBgImage={customBgImage}
-                                        setCustomBgImage={setCustomBgImage}
-                                        customBgOpacity={customBgOpacity}
-                                        setCustomBgOpacity={setCustomBgOpacity}
-                                        customBgBlur={customBgBlur}
-                                        setCustomBgBlur={setCustomBgBlur}
-                                        textColor={textColor}
-                                        setTextColor={setTextColor}
-                                    />
-                                </SettingsCard>
-                            </SortableSettingsCard>
-                        );
-                    }
-                    return (
-                        <SortableSettingsCard key={cardId} index={index}>
-                            <SettingsCard
-                                cardClass={cfg.cardClass}
-                                icon={cfg.icon}
-                                title={cfg.title}
-                                defaultOpen={true}
-                                dragHandle={<SettingsDragHandle icon={cfg.icon} />}
-                            >
-                                {cardId === "config" && (
-                                    <div className="rh-config-content">
-                                        <RhApiKeySettingsBlock
-                                            apiKeys={apiKeys}
-                                            apiKeyMode={apiKeyMode}
-                                            setApiKeyForMode={setApiKeyForMode}
-                                            setApiKeyMode={setApiKeyMode}
-                                            pushStatus={pushStatus}
-                                        />
-                                        <div className="rh-config-app-block">
-                                            <div className="rh-config-row3">
-                                                <label className="rh-config-label">AI 应用</label>
-                                            </div>
-                                            <div className={`rh-config-row4 ${!keyValid ? "is-disabled" : ""}`}>
-                                                <RhAppSelect
-                                                    options={appOptions}
-                                                    value={selectedAppId}
-                                                    onChange={handleAppSelect}
-                                                    placeholder="选择应用"
-                                                    disabled={!keyValid}
-                                                    onDeleteApp={handleDeleteApp}
-                                                    savedApps={savedApps}
-                                                    onReorderApps={(fromIndex, toIndex) => {
-                                                        setSavedApps((prev) => {
-                                                            const validPrev = Array.isArray(prev) ? prev : [];
-                                                            const next = [...validPrev];
-                                                            const [removed] = next.splice(fromIndex, 1);
-                                                            next.splice(toIndex, 0, removed);
-                                                            return next;
-                                                        });
-                                                    }}
-                                                />
-                                            </div>
-                                            <button
-                                                type="button"
-                                                className="rh-config-reset-btn rh-config-add-app-btn"
-                                                onClick={() => setShowAddAppPopup(true)}
-                                                disabled={!keyValid}
-                                            >
-                                                添加 AI 应用
-                                            </button>
-                                            <div className="rh-app-bundle-actions">
-                                                <button type="button" className="rh-config-reset-btn" onClick={handleImportAppBundle}>导入集合包</button>
-                                                <button type="button" className="rh-config-reset-btn" onClick={() => setShowExportBundlePopup(true)}>导出集合包</button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                )}
-                            </SettingsCard>
-                        </SortableSettingsCard>
-                    );
-                })}
-            </SortableSettingsList>
-
-            {showExportBundlePopup && (
-                <div className="xl-popup-overlay" onClick={() => setShowExportBundlePopup(false)}>
-                    <div className="xl-popup-dialog" onClick={(e) => e.stopPropagation()}>
-                        <div className="xl-popup-icon">📦</div>
-                        <div className="xl-popup-title">导出 AI 应用集合包</div>
-                        <div className="xl-popup-subtitle">输入导出的 JSON 文件名</div>
-                        <div className="xl-popup-body">
-                            <div className="xl-input-wrapper">
-                                <span className="xl-input-icon">✎</span>
-                                <input
-                                    className="xl-input-field"
-                                    type="text"
-                                    value={exportBundleName}
-                                    onChange={(e) => setExportBundleName(e.target.value)}
-                                    placeholder={RH_DEFAULT_APP_BUNDLE_NAME}
-                                    autoFocus
+    const rhSettingsTabs = [
+        {
+            id: "config",
+            label: "API与应用",
+            icon: <IconSettingKey />,
+            content: (
+                <SettingsCard cardClass="rh-config-card" icon={<IconSettingKey />} title="API 与 AI 应用管理" defaultOpen={true}>
+                    <div className="rh-config-content">
+                        <RhApiKeySettingsBlock
+                            apiKeys={apiKeys}
+                            apiKeyMode={apiKeyMode}
+                            apiKeySite={apiKeySite}
+                            setApiKeyForMode={setApiKeyForMode}
+                            setApiKeyMode={setApiKeyMode}
+                            setApiKeySite={setApiKeySite}
+                            pushStatus={pushStatus}
+                        />
+                        <div className="rh-config-app-block">
+                            <div className="rh-config-row3">
+                                <label className="rh-config-label">AI 应用 / 工作流</label>
+                            </div>
+                            <div className={`rh-config-row4 ${!keyValid ? "is-disabled" : ""}`}>
+                                <RhAppSelect
+                                    options={appOptions}
+                                    value={selectedAppId}
+                                    onChange={handleAppSelect}
+                                    placeholder="选择 AI 应用 / 工作流"
+                                    disabled={!keyValid}
+                                    onDeleteApp={handleDeleteApp}
+                                    savedApps={savedApps}
+                                    onReorderApps={(fromIndex, toIndex) => {
+                                        setSavedApps((prev) => {
+                                            const validPrev = Array.isArray(prev) ? prev : [];
+                                            const next = [...validPrev];
+                                            const [removed] = next.splice(fromIndex, 1);
+                                            next.splice(toIndex, 0, removed);
+                                            return next;
+                                        });
+                                    }}
                                 />
                             </div>
-                        </div>
-                        <div className="xl-popup-actions">
-                            <button className="xl-btn xl-btn-secondary" onClick={() => setShowExportBundlePopup(false)}>
-                                取消
-                            </button>
-                            <button className={`xl-btn xl-btn-primary ${exportingBundle ? "is-loading" : ""}`} onClick={exportingBundle ? undefined : handleExportAppBundle} disabled={exportingBundle}>
-                                {exportingBundle ? "导出中..." : "导出"}
+                            <button
+                                type="button"
+                                className="rh-config-reset-btn rh-config-add-app-btn"
+                                onClick={() => setShowAddAppPopup(true)}
+                                disabled={!keyValid}
+                            >
+                                添加 AI 应用 / 工作流
                             </button>
                         </div>
                     </div>
-                </div>
-            )}
+                </SettingsCard>
+            ),
+        },
+        {
+            id: "interaction",
+            label: "交互缓存",
+            icon: <IconSettingSliders />,
+            content: (
+                <SettingsCard cardClass="rh-interaction-card" icon={<IconSettingSliders />} title="交互与缓存" defaultOpen={true}>
+                    <SharedInteractionSettingsContent
+                        pushStatus={pushStatus}
+                        workbenchId={RESULT_WORKBENCH_RUNNINGHUB}
+                        rhAutoReturnEnabled={rhAutoReturnEnabled}
+                        setRhAutoReturnEnabled={setRhAutoReturnEnabled}
+                        concurrentReturnGroupEnabled={concurrentReturnGroupEnabled}
+                        setConcurrentReturnGroupEnabled={setConcurrentReturnGroupEnabled}
+                        uploadLongEdgeMax={uploadLongEdgeMax}
+                        setUploadLongEdgeMax={setUploadLongEdgeMax}
+                        uploadImageFormat={uploadImageFormat}
+                        setUploadImageFormat={setUploadImageFormat}
+                        soundMuted={soundMuted}
+                        setSoundMuted={setSoundMuted}
+                        soundFileOptions={soundFileOptions}
+                        successSoundFile={successSoundFile}
+                        setSuccessSoundFile={setSuccessSoundFile}
+                        failSoundFile={failSoundFile}
+                        setFailSoundFile={setFailSoundFile}
+                        onOpenSoundFolder={onOpenSoundFolder}
+                        onRefreshSoundFiles={onRefreshSoundFiles}
+                    />
+                </SettingsCard>
+            ),
+        },
+        {
+            id: "personalization",
+            label: "外观个性",
+            icon: <IconSettingPalette />,
+            content: (
+                <SettingsCard cardClass="rh-personalization-card" icon={<IconSettingPalette />} title="外观个性" defaultOpen={true}>
+                    <SharedPersonalizationSettingsContent
+                        themeMode={themeMode}
+                        setThemeMode={setThemeMode}
+                        themeColorStart={themeColorStart}
+                        setThemeColorStart={setThemeColorStart}
+                        themeColorEnd={themeColorEnd}
+                        setThemeColorEnd={setThemeColorEnd}
+                        opacity={opacity}
+                        setOpacity={setOpacity}
+                        blur={blur}
+                        setBlur={setBlur}
+                        customBgEnabled={customBgEnabled}
+                        setCustomBgEnabled={setCustomBgEnabled}
+                        customBgImage={customBgImage}
+                        setCustomBgImage={setCustomBgImage}
+                        customBgOpacity={customBgOpacity}
+                        setCustomBgOpacity={setCustomBgOpacity}
+                        customBgBlur={customBgBlur}
+                        setCustomBgBlur={setCustomBgBlur}
+                        textColor={textColor}
+                        setTextColor={setTextColor}
+                    />
+                </SettingsCard>
+            ),
+        },
+    ];
+
+    return (
+        <div className="rh-settings-wrap settings-container">
+            <Arch3SettingsTabs tabs={rhSettingsTabs} />
 
             {showAddAppPopup && (
                 <div className="xl-popup-overlay" onClick={() => !addingApp && setShowAddAppPopup(false)}>
                     <div className="xl-popup-dialog" onClick={(e) => e.stopPropagation()}>
                         <div className="xl-popup-icon">🎨</div>
-                        <div className="xl-popup-title">添加新应用</div>
-                        <div className="xl-popup-subtitle">输入应用ID或链接来添加</div>
+                        <div className="xl-popup-title">添加 AI 应用 / 工作流</div>
+                        <div className="xl-popup-subtitle">
+                            输入 ID（按当前{apiKeySite === "ai" ? "国际站" : "国内站"}）或 RunningHub 完整链接
+                        </div>
                         <div className="xl-popup-body">
                             <div className="xl-input-wrapper">
                                 <span className="xl-input-icon">🔗</span>
@@ -951,7 +959,7 @@ function RhSettingsPlaceholder({
                                     type="text"
                                     value={newAppInput}
                                     onChange={(e) => setNewAppInput(e.target.value)}
-                                    placeholder="输入应用ID或粘贴链接..."
+                                    placeholder="输入 ID（按当前站点）或完整链接..."
                                     autoFocus
                                 />
                             </div>
@@ -967,7 +975,7 @@ function RhSettingsPlaceholder({
                                         解析中...
                                     </>
                                 ) : (
-                                    "添加应用"
+                                    "添加"
                                 )}
                             </button>
                         </div>
@@ -981,10 +989,12 @@ function RhSettingsPlaceholder({
 export function RunninghubShell({ isActiveProduct = true }) {
     const { pushStatus } = useStatus();
     const [activeProduct, setActiveProduct] = usePersistedState("xlrh_active_product", "runninghub");
+    const [currentPage, setCurrentPage] = useState("home");
     const activeProductMode = activeProduct === "banana" ? "banana" : activeProduct === "forge" ? "forge" : activeProduct === "comfy" ? "comfy" : "runninghub";
     const changeProduct = useCallback((mode) => {
         const next = mode === "banana" ? "banana" : mode === "forge" ? "forge" : mode === "comfy" ? "comfy" : "runninghub";
         requestCloseRhAppDropdowns();
+        setCurrentPage("home");
         setActiveProduct(next);
         pushStatus(next === "banana" ? "已切换到 Banana" : next === "forge" ? "已切换到 Forge UI" : next === "comfy" ? "已切换到 Comfy UI" : "已切换到 RunningHub", 2500);
     }, [pushStatus, setActiveProduct]);
@@ -997,24 +1007,49 @@ export function RunninghubShell({ isActiveProduct = true }) {
 
     const [cardOrder, setCardOrder] = usePersistedState("rh_settings_card_order", DEFAULT_RH_SETTINGS_CARD_ORDER);
     const [showResetConfirm, setShowResetConfirm] = useState(false);
-    const [currentPage, setCurrentPage] = useState("home");
     const [accountStatus, setAccountStatus] = useState(null);
-    const [accountStatusCacheUntil, setAccountStatusCacheUntil] = useState(0);
+    const accountStatusCacheUntilRef = useRef(0);
     const accountStatusCacheKeyRef = useRef("");
+    const accountRequestIdRef = useRef(0);
     const [savedApps, setSavedApps] = usePersistedState(RH_SAVED_APPS_KEY, []);
     const [webappId, setWebappId] = usePersistedState("rh_webapp_id", "");
     const [rhDefinitionRefreshTick, setRhDefinitionRefreshTick] = useState(0);
+    const selectedSavedApp = useMemo(
+        () => (Array.isArray(savedApps) ? savedApps : []).find((app) => String(app?.webappId || "") === String(webappId || "")),
+        [savedApps, webappId]
+    );
+    const selectedBaseUrl = rhBaseUrlFromSavedApp(selectedSavedApp);
 
-    const { apiKey, apiKeys, apiKeyMode, setApiKeyForMode, setApiKeyMode } = useRhApiKey();
-    const [themeColorStart, setThemeColorStart] = usePersistedState("rh_theme_color_start", "#38d7c8");
-    const [themeColorEnd, setThemeColorEnd] = usePersistedState("rh_theme_color_end", "#8b7cff");
+    useEffect(() => {
+        setSavedApps((prev) => removeDeprecatedRhSavedApps(prev));
+        setWebappId((prev) => (isDeprecatedRhAppId(prev) ? "" : prev));
+    }, [setSavedApps, setWebappId]);
+
+    const {
+        apiKeys,
+        apiKeyMode,
+        apiKeySite,
+        setApiKeyForMode,
+        setApiKeyMode,
+        setApiKeySite,
+        getApiKeyForBaseUrl,
+    } = useRhApiKey();
+    const selectedApiKey = getApiKeyForBaseUrl(selectedBaseUrl);
+    const accountBaseUrl = apiKeySite === "ai" ? RH_INTERNATIONAL_BASE_URL : RH_DEFAULT_BASE_URL;
+    const accountApiKey = getApiKeyForBaseUrl(accountBaseUrl);
+    const hasAnyApiKey = useMemo(
+        () => ["cn", "ai"].some((site) => ["consumer", "enterprise"].some((mode) => String(apiKeys?.[site]?.[mode] || "").trim())),
+        [apiKeys]
+    );
+    const [themeColorStart, setThemeColorStart] = usePersistedState("rh_theme_color_start", "#f5b553");
+    const [themeColorEnd, setThemeColorEnd] = usePersistedState("rh_theme_color_end", "#df912a");
     const [opacity, setOpacity] = usePersistedState("rh_opacity", RH_DEFAULT_OPACITY);
     const [blur, setBlur] = usePersistedState("rh_blur", RH_DEFAULT_BLUR);
     const [customBgEnabled, setCustomBgEnabled] = usePersistedState("rh_custom_bg_enabled", false);
     const [customBgImage, setCustomBgImage] = usePersistedState("rh_custom_bg_image", "");
     const [customBgOpacity, setCustomBgOpacity] = usePersistedState("rh_custom_bg_opacity", 0.3);
     const [customBgBlur, setCustomBgBlur] = usePersistedState("rh_custom_bg_blur", 5);
-    const [textColor, setTextColor] = usePersistedState("rh_text_color", "#ffffff");
+    const [textColor, setTextColor] = usePersistedState("rh_text_color", "#f3f5f8");
     const [themeMode, setThemeMode] = usePersistedState("rh_theme_mode", "dark");
     const [duckDecodeEnabled, setDuckDecodeEnabled] = usePersistedState("rh_duck_decode_enabled", false);
     const [rhAutoReturnEnabled, setRhAutoReturnEnabled] = usePersistedState("rh_auto_return_enabled", true);
@@ -1050,37 +1085,8 @@ export function RunninghubShell({ isActiveProduct = true }) {
     const handleRetrySharedPlace = useCallback((platform, runId) => {
         taskActionRefs.current[platform]?.retryPlace?.(runId);
     }, []);
-
-    useEffect(() => {
-        if (readCompatLocalStorage(RH_SOUND_DEFAULTS_MIGRATED_KEY) === "1") return;
-        setSuccessSoundFile((current) => current === RH_LEGACY_SUCCESS_SOUND ? DEFAULT_SUCCESS_SOUND : current);
-        setFailSoundFile((current) => current === RH_LEGACY_FAIL_SOUND ? DEFAULT_FAIL_SOUND : current);
-        writeCompatLocalStorage(RH_SOUND_DEFAULTS_MIGRATED_KEY, "1");
-    }, [setFailSoundFile, setSuccessSoundFile]);
-
-    useEffect(() => {
-        if (readCompatLocalStorage(RH_UPLOAD_LONG_EDGE_DEFAULT_MIGRATED_KEY) === "1") return;
-        const raw = readCompatLocalStorage("rh_image_long_edge_max");
-        let stored = raw;
-        try {
-            stored = raw == null ? raw : JSON.parse(raw);
-        } catch (_) {
-            stored = raw;
-        }
-        if (raw == null || stored === RH_LEGACY_UPLOAD_LONG_EDGE || stored === String(RH_LEGACY_UPLOAD_LONG_EDGE)) {
-            setUploadLongEdgeMax(RH_UPLOAD_DEFAULT_LONG_EDGE);
-        }
-        writeCompatLocalStorage(RH_UPLOAD_LONG_EDGE_DEFAULT_MIGRATED_KEY, "1");
-    }, [setUploadLongEdgeMax]);
-
-    useEffect(() => {
-        if (readCompatLocalStorage(RH_EDGE_FEATHER_DEFAULT_MIGRATED_KEY) === "1") return;
-        const stored = readCompatLocalStorage("xlrh_place_edge_feather_enabled");
-        if (stored == null || stored === "" || stored === "true") {
-            writeCompatLocalStorage("xlrh_place_edge_feather_enabled", "false");
-            notifyPlaceEdgeFeatherChanged({ enabled: false });
-        }
-        writeCompatLocalStorage(RH_EDGE_FEATHER_DEFAULT_MIGRATED_KEY, "1");
+    const handleTruncateSharedRun = useCallback((platform, runId) => {
+        taskActionRefs.current[platform]?.truncate?.(runId);
     }, []);
 
     const toggleDuckDecode = useCallback(() => {
@@ -1092,10 +1098,18 @@ export function RunninghubShell({ isActiveProduct = true }) {
     }, [pushStatus, setDuckDecodeEnabled]);
 
     const refreshSoundFileOptions = useCallback(async () => {
-        const files = await listSoundFiles();
-        setSoundFileOptions(files);
-        setSuccessSoundFile((current) => files.includes(current) ? current : (files.includes(DEFAULT_SUCCESS_SOUND) ? DEFAULT_SUCCESS_SOUND : files[0] || DEFAULT_SUCCESS_SOUND));
-        setFailSoundFile((current) => files.includes(current) ? current : (files.includes(DEFAULT_FAIL_SOUND) ? DEFAULT_FAIL_SOUND : files[0] || DEFAULT_FAIL_SOUND));
+        try {
+            const files = await listSoundFiles();
+            setSoundFileOptions((prev) => (
+                Array.isArray(prev) && prev.length === files.length && prev.every((item, idx) => item === files[idx])
+                    ? prev
+                    : files
+            ));
+            setSuccessSoundFile((current) => files.includes(current) ? current : (files.includes(DEFAULT_SUCCESS_SOUND) ? DEFAULT_SUCCESS_SOUND : files[0] || DEFAULT_SUCCESS_SOUND));
+            setFailSoundFile((current) => files.includes(current) ? current : (files.includes(DEFAULT_FAIL_SOUND) ? DEFAULT_FAIL_SOUND : files[0] || DEFAULT_FAIL_SOUND));
+        } catch (error) {
+            console.warn("[RunninghubShell] refreshSoundFileOptions failed:", error);
+        }
     }, []);
 
     const handleOpenSoundFolder = useCallback(async () => {
@@ -1111,15 +1125,65 @@ export function RunninghubShell({ isActiveProduct = true }) {
 
     useEffect(() => {
         refreshSoundFileOptions();
-        const timer = window.setInterval(refreshSoundFileOptions, 5000);
-        return () => window.clearInterval(timer);
-    }, [refreshSoundFileOptions]);
+        const handleWindowFocus = () => { refreshSoundFileOptions(); };
+        const handleVisibilityChange = () => {
+            if (typeof document !== "undefined" && document.visibilityState === "visible") {
+                refreshSoundFileOptions();
+            }
+        };
+        window.addEventListener("focus", handleWindowFocus);
+        if (typeof document !== "undefined") {
+            document.addEventListener("visibilitychange", handleVisibilityChange);
+        }
+        const timer = currentPage === "settings" ? window.setInterval(refreshSoundFileOptions, 5000) : null;
+        return () => {
+            window.removeEventListener("focus", handleWindowFocus);
+            if (typeof document !== "undefined") {
+                document.removeEventListener("visibilitychange", handleVisibilityChange);
+            }
+            if (timer != null) window.clearInterval(timer);
+        };
+    }, [currentPage, refreshSoundFileOptions]);
+
+    useEffect(() => {
+        try {
+            if (!localStorage.getItem(RH_GLASS_DEFAULT_MIGRATION_KEY)) {
+                localStorage.setItem(RH_GLASS_DEFAULT_MIGRATION_KEY, "1");
+                setOpacity(RH_DEFAULT_OPACITY);
+                setBlur(RH_DEFAULT_BLUR);
+            }
+        } catch (_) {}
+    }, [setBlur, setOpacity]);
+
+    useEffect(() => {
+        const startLow = String(themeColorStart || "").trim().toLowerCase();
+        const endLow = String(themeColorEnd || "").trim().toLowerCase();
+        const textLow = String(textColor || "").trim().toLowerCase();
+        const isLegacyMintPurple =
+            (startLow === "#78e4d3" && endLow === "#7fa9ff") ||
+            (startLow === "#38d7c8" && endLow === "#8b7cff");
+        if (isLegacyMintPurple) {
+            setThemeColorStart("#f5b553");
+            setThemeColorEnd(themeMode === "light" ? "#e6a23c" : "#df912a");
+        }
+        if (themeMode === "light" && (textLow === "#ffffff" || textLow === "#fff" || textLow === "#eef5f7" || textLow === "#f3f5f8")) {
+            setTextColor("#181c24");
+        } else if (themeMode === "dark" && textLow === "#181c24") {
+            setTextColor("#f3f5f8");
+        }
+    }, [themeMode]);
 
     useEffect(() => {
         if (customBgEnabled && customBgImage && Number(customBgOpacity) <= 0) {
             setCustomBgOpacity(0.3);
             return;
         }
+
+        const textLow = String(textColor || "").trim().toLowerCase();
+        const effectiveTextColor =
+            themeMode === "light" && (textLow === "#ffffff" || textLow === "#fff" || textLow === "#eef5f7" || textLow === "#f3f5f8")
+                ? "#181c24"
+                : textColor;
 
         const root = document.documentElement;
         root.style.setProperty('--rh-theme-start', themeColorStart);
@@ -1128,29 +1192,26 @@ export function RunninghubShell({ isActiveProduct = true }) {
         root.style.setProperty('--rh-theme-end-rgb', hexToRgb(themeColorEnd));
         root.style.setProperty('--rh-opacity', opacity);
         root.style.setProperty('--rh-blur', `${blur}px`);
-        root.style.setProperty('--rh-text-color', textColor);
-    }, [themeColorStart, themeColorEnd, opacity, blur, textColor, customBgEnabled, customBgImage, customBgOpacity, setCustomBgOpacity]);
+        root.style.setProperty('--rh-text-color', effectiveTextColor);
+    }, [themeMode, themeColorStart, themeColorEnd, opacity, blur, textColor, customBgEnabled, customBgImage, customBgOpacity, setCustomBgOpacity]);
 
     const showCustomBackground = customBgEnabled && !!customBgImage;
 
     useEffect(() => {
         loadFontSize();
         const validSavedApps = Array.isArray(savedApps) ? savedApps : [];
-        const shouldApplyDefaultBundle = !localStorage.getItem(RH_DEFAULT_APP_BUNDLE_APPLIED_KEY);
         const nextApps = mergeMissingRhBuiltinApps(validSavedApps);
-        if (shouldApplyDefaultBundle) {
-            localStorage.setItem(RH_DEFAULT_APP_BUNDLE_APPLIED_KEY, "1");
-        }
         if (JSON.stringify(nextApps) !== JSON.stringify(validSavedApps)) {
             setSavedApps(nextApps);
         }
         const appsForRefresh = nextApps;
-        const needsAppInfoSync = savedAppsNeedsNameSyncFromApi(appsForRefresh) || appsForRefresh.some((a) => !a?.coverUrl && !a?.iconUrl);
+        const needsAppInfoSync = savedAppsNeedsNameSyncFromApi(appsForRefresh) || appsForRefresh.some(
+            (a) => normalizeRhResourceType(a?.resourceType) !== RH_RESOURCE_WORKFLOW && !a?.coverUrl && !a?.iconUrl
+        );
         if (needsAppInfoSync) {
-            const key = apiKey || "";
-            if (key) {
+            if (hasAnyApiKey) {
                 pushStatus("正在从 RunningHub 获取应用封面图...", 0);
-                refreshRhSavedAppNamesFromApi(key, appsForRefresh, setSavedApps).then((r) => {
+                refreshRhSavedAppNamesFromApi(getApiKeyForBaseUrl, appsForRefresh, setSavedApps).then((r) => {
                     pushStatus(`封面获取完成：${r.coverOk || 0} 张，应用 ${r.ok} 个${r.fail ? `，${r.fail} 个解析失败` : ""}`, r.fail ? 5500 : 4000);
                 }).catch((e) => {
                     const msg = rhShellErrorMessage(e);
@@ -1162,11 +1223,8 @@ export function RunninghubShell({ isActiveProduct = true }) {
         if (storedOrder) {
             try {
                 const parsed = JSON.parse(storedOrder);
-                if (Array.isArray(parsed)) {
-                    const migrated = parsed.includes("appearance") ? DEFAULT_RH_SETTINGS_CARD_ORDER : parsed;
-                    if (JSON.stringify(migrated) !== JSON.stringify(cardOrder)) {
-                        setCardOrder(migrated);
-                    }
+                if (Array.isArray(parsed) && JSON.stringify(parsed) !== JSON.stringify(cardOrder)) {
+                    setCardOrder(parsed);
                 }
             } catch (e) {
                 console.error("[RhSettings] Failed to parse card order:", e);
@@ -1176,26 +1234,33 @@ export function RunninghubShell({ isActiveProduct = true }) {
 
     const fetchAccountStatus = useCallback((force) => {
         const now = Date.now();
-        const key = apiKey || "";
-        if (!force && accountStatusCacheKeyRef.current === key && now < accountStatusCacheUntil) return;
+        const key = accountApiKey || "";
+        const cacheKey = `${accountBaseUrl}\0${key}`;
+        if (!force && accountStatusCacheKeyRef.current === cacheKey && now < accountStatusCacheUntilRef.current) return;
+        const requestId = ++accountRequestIdRef.current;
         if (!key) {
             accountStatusCacheKeyRef.current = "";
+            accountStatusCacheUntilRef.current = 0;
             setAccountStatus(null);
             return;
         }
-        accountStatusCacheKeyRef.current = key;
-        setAccountStatus((prev) => ({ ...(prev || {}), loading: true, error: "" }));
-        rhFetchAccountStatus(RH_DEFAULT_BASE_URL, key).then((status) => {
+        accountStatusCacheKeyRef.current = cacheKey;
+        setAccountStatus({ loading: true, remainPoint: "-", remainMoney: "-", remainCoins: "-", error: "" });
+        rhFetchAccountStatus(accountBaseUrl, key).then((status) => {
+            if (requestId !== accountRequestIdRef.current) return;
             setAccountStatus({ ...status, loading: false });
-            setAccountStatusCacheUntil(Date.now() + ACCOUNT_CACHE_MS);
+            accountStatusCacheUntilRef.current = Date.now() + ACCOUNT_CACHE_MS;
         }).catch((e) => {
-            setAccountStatus((prev) => ({ ...(prev || {}), error: rhShellErrorMessage(e), loading: false }));
+            if (requestId !== accountRequestIdRef.current) return;
+            accountStatusCacheKeyRef.current = "";
+            accountStatusCacheUntilRef.current = 0;
+            setAccountStatus({ remainPoint: "-", remainMoney: "-", remainCoins: "-", error: rhShellErrorMessage(e), loading: false });
         });
-    }, [apiKey, accountStatusCacheUntil]);
+    }, [accountApiKey, accountBaseUrl]);
 
     useEffect(() => {
         fetchAccountStatus(false);
-    }, [apiKey, fetchAccountStatus]);
+    }, [accountApiKey, accountBaseUrl, fetchAccountStatus]);
 
     const toggleSettings = useCallback(() => {
         requestCloseRhAppDropdowns();
@@ -1204,6 +1269,15 @@ export function RunninghubShell({ isActiveProduct = true }) {
 
     const isHome = currentPage === "home";
     const themeModeClass = themeMode === "dark" ? "rh-theme-dark" : "rh-theme-light";
+
+    useEffect(() => {
+        if (typeof document === "undefined" || !document.body) return undefined;
+        document.body.classList.toggle("rh-theme-light", themeMode !== "dark");
+        document.body.classList.toggle("rh-theme-dark", themeMode === "dark");
+        return () => {
+            document.body.classList.remove("rh-theme-light", "rh-theme-dark");
+        };
+    }, [themeMode]);
 
     useEffect(() => {
         requestCloseRhAppDropdowns();
@@ -1230,7 +1304,7 @@ export function RunninghubShell({ isActiveProduct = true }) {
 
     return (
         <div
-            className={`rh-shell-container rh-custom-text-color ${themeModeClass}`}
+            className={`rh-shell-container rh-custom-text-color ${themeModeClass} ${showCustomBackground ? "rh-has-custom-bg" : ""}`}
             style={{
                 display: "flex",
                 flexDirection: "column",
@@ -1244,6 +1318,8 @@ export function RunninghubShell({ isActiveProduct = true }) {
                 bottom: 0,
                 "--topbar-height": "46px",
                 "--xlrh-input-font-size": `${inputFontSize}px`,
+                "--rh-opacity": opacity,
+                "--rh-blur": `${blur}px`,
             }}
         >
             {showCustomBackground && (
@@ -1308,6 +1384,7 @@ export function RunninghubShell({ isActiveProduct = true }) {
                     sharedTaskRuns={sharedTaskRuns}
                     onDismissSharedRun={handleDismissSharedRun}
                     onRetrySharedPlace={handleRetrySharedPlace}
+                    onTruncateSharedRun={handleTruncateSharedRun}
                     onRegisterTaskActions={registerComfyTaskActions}
                 />
             </div>
@@ -1359,10 +1436,11 @@ export function RunninghubShell({ isActiveProduct = true }) {
                     sharedTaskRuns={sharedTaskRuns}
                     onDismissSharedRun={handleDismissSharedRun}
                     onRetrySharedPlace={handleRetrySharedPlace}
+                    onTruncateSharedRun={handleTruncateSharedRun}
                     onRegisterTaskActions={registerForgeTaskActions}
                 />
             </div>
-            <div className="banana-product-panel" style={{ display: activeProductMode === "banana" ? "flex" : "none", flex: "0 0 auto", minHeight: "100%", flexDirection: "column" }}>
+            <div className="banana-product-panel" style={{ display: activeProductMode === "banana" ? "flex" : "none", flex: 1, minHeight: 0, flexDirection: "column" }}>
                 <BananaShell
                     activeProduct={activeProductMode}
                     onChangeProduct={changeProduct}
@@ -1410,6 +1488,7 @@ export function RunninghubShell({ isActiveProduct = true }) {
                     sharedTaskRuns={sharedTaskRuns}
                     onDismissSharedRun={handleDismissSharedRun}
                     onRetrySharedPlace={handleRetrySharedPlace}
+                    onTruncateSharedRun={handleTruncateSharedRun}
                     onRegisterTaskActions={registerBananaTaskActions}
                 />
             </div>
@@ -1420,17 +1499,16 @@ export function RunninghubShell({ isActiveProduct = true }) {
                 onRefresh={() => fetchAccountStatus(true)}
                 onRefreshDefinition={() => setRhDefinitionRefreshTick((tick) => tick + 1)}
                 onRefreshApps={() => {
-                    const key = apiKey || "";
                     const validSavedApps = Array.isArray(savedApps) ? savedApps : [];
                     const restoredApps = appendMissingRhBuiltinApps(validSavedApps);
                     const restoredCount = restoredApps.length - validSavedApps.length;
                     if (restoredCount > 0) setSavedApps(restoredApps);
-                    if (!key) {
+                    if (!hasAnyApiKey) {
                         pushStatus(restoredCount > 0 ? `已恢复默认AI应用：${restoredCount} 个` : "请先配置 API Key", 3000);
                         return Promise.resolve();
                     }
                     pushStatus("正在获取全部AI应用封面图...", 0);
-                    return refreshRhSavedAppNamesFromApi(key, restoredApps, setSavedApps).then((r) => {
+                    return refreshRhSavedAppNamesFromApi(getApiKeyForBaseUrl, restoredApps, setSavedApps).then((r) => {
                         const restoredText = restoredCount > 0 ? `已恢复 ${restoredCount} 个默认应用；` : "";
                         pushStatus(`${restoredText}封面获取完成：${r.coverOk || 0} 张，应用 ${r.ok} 个${r.fail ? `，${r.fail} 个失败` : ""}`, r.fail ? 5500 : 4000);
                     }).catch((e) => {
@@ -1442,7 +1520,8 @@ export function RunninghubShell({ isActiveProduct = true }) {
                 duckDecodeEnabled={duckDecodeEnabled}
                 onToggleDuckDecode={toggleDuckDecode}
                 accountStatus={accountStatus}
-                currentKey={apiKey}
+                currentKey={accountApiKey}
+                baseUrl={accountBaseUrl}
                 isActiveProduct={isActiveProduct}
                 onPopupOpenFetchAccount={() => fetchAccountStatus(false)}
             />
@@ -1461,8 +1540,12 @@ export function RunninghubShell({ isActiveProduct = true }) {
                     pushStatus={pushStatus}
                     savedApps={savedApps}
                     setSavedApps={setSavedApps}
+                    webappId={webappId}
+                    setWebappId={setWebappId}
+                    setApiKeySite={setApiKeySite}
                     onOpenSettings={() => setCurrentPage("settings")}
-                    currentKey={apiKey}
+                    currentKey={selectedApiKey}
+                    hasAnyApiKey={hasAnyApiKey}
                     apiKeyMode={apiKeyMode}
                     isActiveProduct={isActiveProduct && activeProductMode === "runninghub" && isHome}
                     duckDecodeEnabled={duckDecodeEnabled}
@@ -1477,6 +1560,7 @@ export function RunninghubShell({ isActiveProduct = true }) {
                     sharedTaskRuns={sharedTaskRuns}
                     onDismissSharedRun={handleDismissSharedRun}
                     onRetrySharedPlace={handleRetrySharedPlace}
+                    onTruncateSharedRun={handleTruncateSharedRun}
                     onRegisterTaskActions={registerRunningHubTaskActions}
                 />
             </div>
@@ -1495,11 +1579,14 @@ export function RunninghubShell({ isActiveProduct = true }) {
                     onRefreshAccount={() => fetchAccountStatus(true)}
                     savedApps={savedApps}
                     setSavedApps={setSavedApps}
-                    apiKey={apiKey}
                     apiKeys={apiKeys}
                     apiKeyMode={apiKeyMode}
+                    apiKeySite={apiKeySite}
                     setApiKeyForMode={setApiKeyForMode}
                     setApiKeyMode={setApiKeyMode}
+                    setApiKeySite={setApiKeySite}
+                    getApiKeyForBaseUrl={getApiKeyForBaseUrl}
+                    hasAnyApiKey={hasAnyApiKey}
                     webappId={webappId}
                     setWebappId={setWebappId}
                     orderedIds={orderedIds}

@@ -6,8 +6,9 @@
 import React, { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import ReactDOM from "react-dom";
 import { core, app } from "photoshop";
-import { RH_DEFAULT_BASE_URL, RH_LIST_ALLOW_EMPTY_SELECTION } from "../constants.js";
-import { fetchAiAppInputs } from "../appDemo.js";
+import { RH_LIST_ALLOW_EMPTY_SELECTION } from "../constants.js";
+import { rhBaseUrlFromSavedApp, rhSiteFromBaseUrl, rhSiteLabelFromBaseUrl } from "../rhBaseUrl.js";
+import { fetchRhResourceInputs } from "../rhResourceDefinition.js";
 import { formatRhError } from "../rhErrorCodes.js";
 import {
     normalizeRhInputList,
@@ -28,13 +29,18 @@ import {
     MAIN_PREVIEW_MIN_HEIGHT,
 } from "../../components/ImageUpload/constants.js";
 import { scaleDataUrlToMaxSize } from "../../utils/imageEncoder.js";
-import { isInWebView, photoshop } from "../../bridge/uxpBridge.js";
+import { isInWebView, photoshop, xiaoliangRhReleaseUploadSession } from "../../bridge/uxpBridge.js";
 import { isXiaoLiangRhHostCaptureEnabled } from "../../config/xiaoliangRhHostCapture.js";
 import { performAutoPlace } from "../../utils/autoPlace.js";
+import { readConcurrentReturnGroupEnabled } from "../../utils/sharedInteractionSettings.js";
 import { Results } from "../../features/results/index.js";
 import { Operation } from "../../features/operation/index.js";
 import { CollapsibleCard } from "../../components/WorkPanel/CollapsibleCard.jsx";
 import { TaskPreviewThumb } from "../../components/shared/TaskPreviewLightbox.jsx";
+import { Arch3TaskFilmstrip } from "../../components/shared/Arch3TaskFilmstrip.jsx";
+import "../../components/shared/arch3Layout.css";
+import { taskRunBatchText, taskRunBatchTotal, taskRunCanTruncate, taskRunElapsedText, taskRunPlatform, taskRunPlatformLabel, taskRunPreviewBase64, taskRunSnapshot, taskRunSubmitTime, taskRunTitle } from "../../components/shared/taskRunDisplay.js";
+import { taskQueueErrorText } from "../../components/shared/taskErrorMessage.js";
 import { getTempResultFolder } from "../../utils/imageSaver.js";
 import {
     getEffectiveResultFolderToken,
@@ -57,7 +63,6 @@ import { marked } from "marked";
 import "../../components/WorkPanel/WorkPanel.css";
 import "../../components/ImageUpload/ImageUpload.css";
 import { CustomSelect } from "../../components/CustomSelect.jsx";
-import { EditableSliderValue } from "../../components/EditableSliderValue.jsx";
 import "../../components/OptionalParams.css";
 import "../../components/PromptSection.css";
 import "./RhWorkPanel.css";
@@ -86,6 +91,12 @@ import {
     rhCaptureFileName,
     stripBase64FromDataUrl,
 } from "./xlrhRhWorkPanelLogic.js";
+const {
+    firstRhCapturedPlaceContext,
+    listRhFrozenImageUploads,
+    retainRhImageUploadsForDefinition,
+} = require("../rhCaptureRetention.js");
+const { RH_RESOURCE_WORKFLOW, normalizeRhResourceType } = require("../rhResourceType.js");
 
 const storage = require("uxp").storage;
 const fs = storage.localFileSystem;
@@ -128,7 +139,8 @@ async function doFullCapture(mode, longEdgeMax = RH_UPLOAD_DEFAULT_LONG_EDGE, up
     if (isInWebView()) {
         return captureAll(mode, {
             ...captureOpts,
-            ...(allowHostSession ? { __hostUploadSession: true } : {}),
+            __hostUploadSession: allowHostSession,
+            ...(allowHostSession ? { __retainUploadSession: true } : {}),
         });
     }
     let res;
@@ -212,6 +224,7 @@ async function recordRhRunPlaceContextAtRunStart(refMode) {
 }
 
 const ADD_NEW_APP_VALUE = "__rh_add_new__";
+const RH_UPLOAD_BIG_WARN_BYTES = 50 * 1024 * 1024;
 const RhIconTrash = () => (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <polyline points="3 6 5 6 21 6" />
@@ -221,13 +234,16 @@ const RhIconTrash = () => (
     </svg>
 );
 
-/** @typedef {{ kind?: "single"|"batch"; items?: unknown[]; apiKeyTrim: string; webappIdTrim: string; appMetaName: string; normalizedRows: unknown[]; fieldValues: Record<string, string>; pendingUploads: Record<string, unknown>; imageModes: Record<string, string>; mediaRows: unknown[]; imageLongEdgeMax?: number; uploadImageFormat?: string; runSelectionBounds?: { left: number, top: number, right: number, bottom: number } | null; runPlaceDocId?: number | null; rhFrozenAtEnqueue?: boolean; captureDocId?: number | null; captureSelectionBounds?: { left: number, top: number, right: number, bottom: number } | null }} RhRunSnapshot */
+/** @typedef {{ kind?: "single"|"batch"; items?: unknown[]; apiKeyTrim: string; webappIdTrim: string; baseUrl?: string; resourceType?: "ai-app"|"workflow"; appMetaName: string; normalizedRows: unknown[]; fieldValues: Record<string, string>; pendingUploads: Record<string, unknown>; imageModes: Record<string, string>; mediaRows: unknown[]; imageLongEdgeMax?: number; uploadImageFormat?: string; runSelectionBounds?: { left: number, top: number, right: number, bottom: number } | null; runPlaceDocId?: number | null; rhFrozenAtEnqueue?: boolean; captureDocId?: number | null; captureSelectionBounds?: { left: number, top: number, right: number, bottom: number } | null }} RhRunSnapshot */
 
 function clonePendingUploads(src) {
     const o = {};
     if (!src || typeof src !== "object") return o;
     for (const [k, v] of Object.entries(src)) {
-        if (v && typeof v === "object") o[k] = { ...v };
+        if (v && typeof v === "object") {
+            const captureBounds = xlrhPlainBounds(v.captureBounds);
+            o[k] = { ...v, ...(captureBounds ? { captureBounds } : {}) };
+        }
         else o[k] = v;
     }
     return o;
@@ -235,7 +251,7 @@ function clonePendingUploads(src) {
 
 function xlrhBatchFreezeBlocker({ apiKeyTrim, webappIdTrim, normalizedRows, fieldValues, pendingUploads, imageModes }) {
     if (!apiKeyTrim) return { message: "请先在「设置」中填写 API Key", ms: 4000 };
-    if (!webappIdTrim) return { message: "请先在工作台顶部选择 AI 应用", ms: 4000 };
+    if (!webappIdTrim) return { message: "请先在工作台顶部选择 AI 应用 / 工作流", ms: 4000 };
     if (!Array.isArray(normalizedRows) || normalizedRows.length === 0) {
         return { message: "请等待应用加载完成后再加入批处理", ms: 4000 };
     }
@@ -262,9 +278,10 @@ function xlrhUploadRecordFromCapture(capture, previousUpload, prefix) {
     if (!capture?.uploadBase64 && !capture?.uploadSessionId) return null;
     const prior = previousUpload && typeof previousUpload === "object" ? previousUpload : {};
     const mimeType = capture.mimeType || prior.mimeType || "image/png";
-    const bounds = xlrhPlainBounds(capture.bounds);
-    const aspectRatio = bounds && bounds.right > bounds.left && bounds.bottom > bounds.top
-        ? (bounds.right - bounds.left) / (bounds.bottom - bounds.top)
+    const captureBounds = xlrhPlainBounds(capture.bounds) || xlrhPlainBounds(prior.captureBounds);
+    const captureDocId = capture.docId ?? prior.captureDocId ?? null;
+    const aspectRatio = captureBounds && captureBounds.right > captureBounds.left && captureBounds.bottom > captureBounds.top
+        ? (captureBounds.right - captureBounds.left) / (captureBounds.bottom - captureBounds.top)
         : prior.aspectRatio;
     const common = {
         ...prior,
@@ -276,6 +293,8 @@ function xlrhUploadRecordFromCapture(capture, previousUpload, prefix) {
         uploadHeight: capture.uploadHeight ?? prior.uploadHeight,
         uploadFormat: capture.uploadFormat ?? prior.uploadFormat,
         uploadByteLength: capture.uploadByteLength ?? prior.uploadByteLength,
+        captureBounds,
+        captureDocId,
     };
     const sessionId = String(capture.uploadSessionId || "").trim();
     if (sessionId) return { ...common, uploadSessionId: sessionId, frozenUploadSessionId: sessionId, base64: "" };
@@ -347,7 +366,7 @@ function findRhPresetById(presets, presetId) {
 
 function xlrhPresetBlocker({ action, webappIdTrim, rowCount, presetId }) {
     if (action === "delete") return presetId ? null : { text: "请先选择要删除的预设", ms: 3000 };
-    if (!webappIdTrim) return { text: "请先选择 AI 应用", ms: 3000 };
+    if (!webappIdTrim) return { text: "请先选择 AI 应用 / 工作流", ms: 3000 };
     if (rowCount === 0) {
         return action === "create"
             ? { text: "请等待应用加载完成后再新增预设", ms: 4000 }
@@ -357,12 +376,34 @@ function xlrhPresetBlocker({ action, webappIdTrim, rowCount, presetId }) {
     return null;
 }
 
-function xlrhPresetSnapshot(name, fieldValues, imageModes) {
-    return { name, fieldValues, imageModes };
+function xlrhPresetSnapshot(name, fieldValues, imageModes, normalizedRows = []) {
+    const mediaKeys = new Set(
+        (Array.isArray(normalizedRows) ? normalizedRows : [])
+            .filter((row) => row?.fieldType === "IMAGE" || row?.fieldType === "AUDIO" || row?.fieldType === "VIDEO")
+            .map((row) => rhInputRowKey(row.nodeId, row.fieldName))
+    );
+    const cleanedFieldValues = Object.fromEntries(
+        Object.entries(fieldValues && typeof fieldValues === "object" ? fieldValues : {}).filter(([key]) => !mediaKeys.has(key))
+    );
+    return { name, fieldValues: cleanedFieldValues, imageModes };
 }
 
 function xlrhRefreshPresetList(setTick) {
     setTick((tick) => tick + 1);
+}
+
+function releaseDroppedUploadSessions(prevUploads, nextUploads = {}) {
+    const kept = new Set();
+    for (const slot of Object.values(nextUploads || {})) {
+        const sid = String(slot?.uploadSessionId || "").trim();
+        if (sid) kept.add(sid);
+    }
+    for (const slot of Object.values(prevUploads || {})) {
+        const sid = String(slot?.uploadSessionId || "").trim();
+        if (sid && !kept.has(sid)) {
+            xiaoliangRhReleaseUploadSession(sid).catch(() => {});
+        }
+    }
 }
 
 function resetXlrhLoadedAppState(actions) {
@@ -370,7 +411,10 @@ function resetXlrhLoadedAppState(actions) {
     actions.setAppMeta(null);
     actions.setRows([]);
     actions.setFieldValues({});
-    actions.setPendingUploads({});
+    actions.setPendingUploads((prev) => {
+        releaseDroppedUploadSessions(prev, {});
+        return {};
+    });
     actions.setImageModes({});
     actions.setLoadError("");
     actions.setRunError("");
@@ -483,29 +527,19 @@ function RhNumberParamRow({ model, row, fieldValues, setField }) {
     const effectiveValue = raw !== "" && raw != null ? raw : fallback;
     const bounds = xlrhNumericBounds(row, model.numericVariant);
     const clampedValue = xlrhClampNumber(effectiveValue, model.numericVariant, bounds.min, bounds.max);
-    const sliderValue = clampedValue ?? bounds.min ?? 0;
-    const displayValue = clampedValue ?? "";
-    const parseNext = (value) => (model.numericVariant === "int" ? parseInt(value, 10) : parseFloat(value));
+    const stepperValue = clampedValue ?? "";
     return (
-        <div className="rh-param-row rh-param-row--numeric rh-param-row--slider">
+        <div className="rh-param-row rh-param-row--numeric">
             <RhParamCaption model={model} side />
-            <div className="rh-param-control-col rh-param-control-col--slider">
-                <div className="rh-param-slider-wrapper">
-                    <input
-                        type="range"
-                        min={bounds.min ?? 0}
-                        max={bounds.max ?? 100}
-                        step={bounds.step}
-                        value={sliderValue}
-                        onChange={(event) => setField(model.key, xlrhClampNumber(parseNext(event.target.value), model.numericVariant, bounds.min, bounds.max) ?? "")}
-                        className="xlrh-slider"
-                    />
-                    <EditableSliderValue
-                        value={displayValue}
-                        parseValue={(next) => xlrhClampNumber(parseNext(next), model.numericVariant, bounds.min, bounds.max) ?? ""}
-                        onCommit={(next) => setField(model.key, next)}
-                    />
-                </div>
+            <div className="rh-param-control-col rh-param-control-col--numeric">
+                <RhParamNumericStepper
+                    value={stepperValue}
+                    variant={model.numericVariant}
+                    step={bounds.step}
+                    min={bounds.min}
+                    max={bounds.max}
+                    onChange={(next) => setField(model.key, next)}
+                />
             </div>
         </div>
     );
@@ -529,7 +563,7 @@ function RhTextParamRow({ model, fieldValues, setField }) {
  * 工作台顶栏：调用参数 CustomSelect（标签 | 值 + 下拉）
  * @param {{ disabled?: boolean }} props.disabled — 无 API Key 时暗淡且不可展开
  */
-function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, onOpenSettings, onRemoveSavedApp, disabled = false, active = true }) {
+function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, setApiKeySite, onOpenSettings, onRemoveSavedApp, disabled = false, active = true }) {
     const [isOpen, setIsOpen] = useState(false);
     const [isClosing, setIsClosing] = useState(false);
     const containerRef = useRef(null);
@@ -637,7 +671,7 @@ function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, onOpenSettings
 
     const webappIdTrim = (webappId || "").trim();
     const selected = options.find((o) => String(o.id) === String(webappIdTrim));
-    const display = selected?.label ?? "请选择应用";
+    const display = selected?.label ?? "请选择 AI 应用 / 工作流";
 
     const pick = useCallback(
         (id) => {
@@ -646,9 +680,14 @@ function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, onOpenSettings
                 onOpenSettings?.();
                 return;
             }
+            const app = validSavedApps.find((item) => String(item?.webappId || "") === String(id));
+            const selectedSite = app
+                ? rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(app))
+                : "";
+            if (selectedSite && typeof setApiKeySite === "function") setApiKeySite(selectedSite);
             setWebappId(String(id));
         },
-        [closeDropdown, onOpenSettings, setWebappId]
+        [closeDropdown, onOpenSettings, setApiKeySite, setWebappId, validSavedApps]
     );
 
     const dropdownContent = (
@@ -683,6 +722,12 @@ function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, onOpenSettings
                     const appName = app?.name || "未命名应用";
                     const appId = opt.id;
                     const coverUrl = app?.coverUrl;
+                    const appSite = app
+                        ? rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(app))
+                        : "";
+                    const appSiteLabel = app
+                        ? rhSiteLabelFromBaseUrl(rhBaseUrlFromSavedApp(app))
+                        : "";
                     return (
                         <div
                             key={String(opt.id)}
@@ -694,6 +739,14 @@ function RhWorkbenchAppSelect({ savedApps, webappId, setWebappId, onOpenSettings
                             }}
                         >
                             <div className="rh-work-app-card-thumbnail">
+                                {appSiteLabel ? (
+                                    <span
+                                        className={`rh-work-app-site-badge ${appSite === "ai" ? "is-international" : "is-domestic"}`}
+                                        title={appSite === "ai" ? "来自 RunningHub 国际站" : "来自 RunningHub 国内站"}
+                                    >
+                                        {appSiteLabel}
+                                    </span>
+                                ) : null}
                                 {coverUrl ? (
                                     <img 
                                         src={coverUrl} 
@@ -862,14 +915,18 @@ function RhSavePresetDialog({ appDisplayName, onSave, onCancel }) {
 }
 
 /**
- * @param {{ pushStatus: (t: string, d?: number) => void, savedApps: Array<{webappId:string,name:string}>, setSavedApps: (v:unknown) => void, onOpenSettings: () => void, currentKey?: string, apiKeyMode?: string, isActiveProduct?: boolean }} props
+ * @param {{ pushStatus: (t: string, d?: number) => void, savedApps: Array<{webappId:string,name:string}>, setSavedApps: (v:unknown) => void, webappId?: string, setWebappId?: (v:unknown) => void, setApiKeySite?: (site:string) => void, onOpenSettings: () => void, currentKey?: string, apiKeyMode?: string, isActiveProduct?: boolean }} props
  */
 export function RhWorkPanel({
     pushStatus,
     savedApps = [],
     setSavedApps,
+    webappId: controlledWebappId,
+    setWebappId: controlledSetWebappId,
+    setApiKeySite,
     onOpenSettings,
     currentKey = "",
+    hasAnyApiKey = false,
     apiKeyMode = "enterprise",
     isActiveProduct = true,
     duckDecodeEnabled = false,
@@ -883,6 +940,7 @@ export function RhWorkPanel({
     sharedTaskRuns,
     onDismissSharedRun,
     onRetrySharedPlace,
+    onTruncateSharedRun,
     onRegisterTaskActions,
     /** 任务结束后刷新顶栏余额（与快照后展示一致） */
     onRefreshAccount,
@@ -890,9 +948,18 @@ export function RhWorkPanel({
     const { pushInvocation } = useStatus();
     const { confirmCaptureSelection, warningDialog: squareSelectionWarningDialog } = useSquareSelectionWarning(pushStatus);
     const duckDecodeEnabledRef = useRef(duckDecodeEnabled);
-    const [webappId, setWebappId] = usePersistedState("rh_webapp_id", "");
+    const [storedWebappId, setStoredWebappId] = usePersistedState("rh_webapp_id", "");
+    const webappId = controlledWebappId == null ? storedWebappId : controlledWebappId;
+    const setWebappId = controlledSetWebappId || setStoredWebappId;
     const apiKeyTrim = (currentKey || "").trim();
     const webappIdTrim = (webappId || "").trim();
+    const selectedSavedResource = useMemo(
+        () => (Array.isArray(savedApps) ? savedApps : []).find((item) => String(item?.webappId || "") === webappIdTrim),
+        [savedApps, webappIdTrim]
+    );
+    const selectedResourceType = normalizeRhResourceType(selectedSavedResource?.resourceType);
+    const selectedBaseUrl = rhBaseUrlFromSavedApp(selectedSavedResource);
+    const definitionSignature = `${apiKeyTrim}\0${webappIdTrim}\0${selectedBaseUrl}\0${selectedResourceType}`;
     const apiKeyModeLabel = apiKeyMode === "consumer" ? "消费级-会员" : "企业级-共享";
 
     useEffect(() => {
@@ -903,10 +970,10 @@ export function RhWorkPanel({
         []
     );
 
-    const [appMeta, setAppMeta] = useState(/** @type {{ name: string, description: string } | null} */ (null));
+    const [appMeta, setAppMeta] = useState(/** @type {{ name: string, description: string, resourceType: "ai-app"|"workflow" } | null} */ (null));
     const [rows, setRows] = useState(/** @type {unknown[]} */ ([]));
     const [fieldValues, setFieldValues] = usePersistedState("rh_field_values", /** @type {Record<string, string>} */ ({}));
-    const [pendingUploads, setPendingUploads] = usePersistedState("rh_pending_uploads",
+    const [pendingUploads, setPendingUploads] = useState(
         /** @type {Record<string, { base64: string, fileName: string, mimeType: string, previewBase64?: string }>} */ ({})
     );
     const [loadError, setLoadError] = useState("");
@@ -921,7 +988,14 @@ export function RhWorkPanel({
     const rhWorkRootRef = useRef(/** @type {HTMLDivElement | null} */ (null));
     /** 已成功加载应用定义的签名，避免切走 RH 再回来时重复 loadDefinition 冲掉表单 */
     const loadedDefSigRef = useRef("");
+    const loadDefSeqRef = useRef(0);
     const lastDefinitionRefreshTickRef = useRef(definitionRefreshTick);
+    const pendingUploadsRef = useRef(pendingUploads);
+    pendingUploadsRef.current = pendingUploads;
+    const webappIdTrimRef = useRef(webappIdTrim);
+    webappIdTrimRef.current = webappIdTrim;
+    const savedAppsRef = useRef(savedApps);
+    savedAppsRef.current = savedApps;
 
     /** 应用介绍折叠状态，默认收起 */
     const [introExpanded, setIntroExpanded] = useState(false);
@@ -951,18 +1025,29 @@ export function RhWorkPanel({
 
     const enqueueRhAutoPlace = useCallback((savedFileNames, groupName, bounds, placeToken, docId) => {
         const prev = rhAutoPlaceQueueRef.current.catch(() => {});
-        const next = prev.then(() => performAutoPlace(savedFileNames, groupName, bounds, placeToken, docId, { force: true }));
+        const next = prev.then(() =>
+            performAutoPlace(savedFileNames, groupName, bounds, placeToken, docId, {
+                force: true,
+                group: readConcurrentReturnGroupEnabled(),
+            })
+        );
         rhAutoPlaceQueueRef.current = next.catch(() => {});
         return next;
     }, []);
 
     const normalizedRows = useMemo(() => normalizeRhInputList(rows), [rows]);
+    const normalizedRowsRef = useRef(normalizedRows);
+    normalizedRowsRef.current = normalizedRows;
     const mediaRows = useMemo(
         () => normalizedRows.filter((r) => r && ["IMAGE", "AUDIO", "VIDEO"].includes(r.fieldType)),
         [normalizedRows]
     );
     const imageRows = useMemo(
         () => mediaRows.filter((r) => r && r.fieldType === "IMAGE"),
+        [mediaRows]
+    );
+    const extraMediaRows = useMemo(
+        () => mediaRows.filter((r) => r && r.fieldType !== "IMAGE"),
         [mediaRows]
     );
     const paramRows = useMemo(
@@ -1000,14 +1085,23 @@ export function RhWorkPanel({
     );
 
     const saveRhImageCapture = useCallback((key, capture, prefix) => {
-        const record = xlrhUploadRecordFromCapture(capture, pendingUploads[key], prefix);
+        const previousSid = String(pendingUploadsRef.current?.[key]?.uploadSessionId || "").trim();
+        const record = xlrhUploadRecordFromCapture(capture, pendingUploadsRef.current?.[key], prefix);
         if (!record) return false;
+        const nextSid = String(record.uploadSessionId || "").trim();
+        if (previousSid && previousSid !== nextSid) {
+            xiaoliangRhReleaseUploadSession(previousSid).catch(() => {});
+        }
         setFieldValues((prev) => ({ ...prev, [key]: record.previewBase64 || "" }));
         setPendingUploads((prev) => ({ ...prev, [key]: record }));
         return true;
-    }, [pendingUploads]);
+    }, []);
 
     const clearRhImageByKey = useCallback((key) => {
+        const previousSid = String(pendingUploadsRef.current?.[key]?.uploadSessionId || "").trim();
+        if (previousSid) {
+            xiaoliangRhReleaseUploadSession(previousSid).catch(() => {});
+        }
         setFieldValues((prev) => ({ ...prev, [key]: "" }));
         setPendingUploads((prev) => {
             const next = { ...prev };
@@ -1016,16 +1110,69 @@ export function RhWorkPanel({
         });
     }, [setFieldValues, setPendingUploads]);
 
+    const handleRhMediaFilePick = useCallback(async (row) => {
+        if (!row) return;
+        const key = rhInputRowKey(row.nodeId, row.fieldName);
+        const isAudio = row.fieldType === "AUDIO";
+        const types = isAudio ? ["mp3", "wav", "ogg", "flac", "m4a", "aac"] : ["mp4", "mov", "webm", "avi", "mkv"];
+        try {
+            const picked = await fs.getFileForOpening({ types });
+            const file = Array.isArray(picked) ? picked[0] : picked;
+            if (!file) return;
+            const raw = await file.read({ format: storage.formats.binary });
+            const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw || []);
+            if (!bytes.byteLength) {
+                pushStatus("所选文件为空", 3500);
+                return;
+            }
+            const chunkSize = 0x8000;
+            let binary = "";
+            for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+                binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+            }
+            const base64 = btoa(binary);
+            const fileName = String(file.name || (isAudio ? "audio.mp3" : "video.mp4")).trim();
+            const ext = (fileName.split(".").pop() || "").toLowerCase();
+            const mimeMap = {
+                mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", flac: "audio/flac", m4a: "audio/mp4", aac: "audio/aac",
+                mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", avi: "video/x-msvideo", mkv: "video/x-matroska",
+            };
+            const mimeType = mimeMap[ext] || (isAudio ? "audio/mpeg" : "video/mp4");
+            const previousSid = String(pendingUploadsRef.current?.[key]?.uploadSessionId || "").trim();
+            if (previousSid) xiaoliangRhReleaseUploadSession(previousSid).catch(() => {});
+            setPendingUploads((prev) => ({
+                ...prev,
+                [key]: { base64, fileName, mimeType, uploadByteLength: bytes.byteLength },
+            }));
+            setFieldValues((prev) => ({ ...prev, [key]: "" }));
+            setRunError("");
+            pushStatus(`已选择文件：${fileName}`, 2500);
+        } catch (error) {
+            const msg = error?.message || String(error || "");
+            if (!/cancel|取消/i.test(msg)) {
+                pushStatus(`选择文件失败：${msg}`, 4500);
+            }
+        }
+    }, [pushStatus, setFieldValues, setPendingUploads]);
+
+    const handleRhMediaClear = useCallback((row) => {
+        if (!row) return;
+        clearRhImageByKey(rhInputRowKey(row.nodeId, row.fieldName));
+    }, [clearRhImageByKey]);
+
     const handleRhImageCapture = useCallback(async (row, index) => {
         const key = rhInputRowKey(row.nodeId, row.fieldName);
         const label = `图${index + 1}`;
         const shouldCapture = await confirmCaptureSelection({ mode: "canvas", clearCapture: () => clearRhImageByKey(key) });
         if (!shouldCapture) return;
+        setRunError("");
         setCapturingImageKey(key);
         try {
             pushStatus(`${label} 正在捕获图像...`, 0);
             const result = await doFullCapture("canvas", imageLongEdgeMax, uploadImageFormatValue);
-            pushStatus(saveRhImageCapture(key, result, "rh-capture") ? `${label} 捕获成功` : `${label} 捕获失败：未获取到图像数据`, 3000);
+            const ok = saveRhImageCapture(key, result, "rh-capture");
+            if (ok) setRunError("");
+            pushStatus(ok ? `${label} 捕获成功` : `${label} 捕获失败：未获取到图像数据`, 3000);
         } catch (err) {
             const msg = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
             pushStatus(`${label} 捕获失败：${msg || "未知错误"}`, 5000);
@@ -1036,6 +1183,7 @@ export function RhWorkPanel({
 
     const handleRhImageClear = useCallback((row) => {
         const key = rhInputRowKey(row.nodeId, row.fieldName);
+        setRunError("");
         clearRhImageByKey(key);
     }, [clearRhImageByKey]);
 
@@ -1044,145 +1192,87 @@ export function RhWorkPanel({
 
     const resolveFullCapturesForSnapshot = useCallback(
         async (/** @type {RhRunSnapshot} */ snap) => {
-            const idRaw = snap.captureDocId;
-            const capId = idRaw != null && idRaw !== "" ? Number(idRaw) : NaN;
-            const needsDocSwitch = Number.isFinite(capId) && snap.rhFrozenAtEnqueue !== true;
-            if (needsDocSwitch) {
-                const bnds = snap.captureSelectionBounds;
-                const hasB =
-                    bnds &&
-                    typeof bnds === "object" &&
-                    [bnds.left, bnds.top, bnds.right, bnds.bottom].every((x) => typeof x === "number");
-                await applyTaskPlaceContextBeforeCapture({
-                    docId: capId,
-                    bounds: hasB ? bnds : null,
-                });
-            }
             let uploadsForRun = clonePendingUploads(snap.pendingUploads);
             const rows = snap.mediaRows || [];
             const maxEdge = normalizeRhImageLongEdgeMax(snap.imageLongEdgeMax);
-            const captureFormat = normalizeRhUploadImageFormat(snap.uploadImageFormat);
-            // 参考图若来自宿主冻结源 session，则每次运行前克隆一个新 session（原冻结源不消费）
-            if (isInWebView() && photoshop.commands?.cloneUploadSession) {
-                for (let i = 1; i < rows.length; i++) {
-                    const row = rows[i];
-                    if (!row || row.fieldType !== "IMAGE") continue;
-                    const refKey = rhInputRowKey(row.nodeId, row.fieldName);
-                    const slot = uploadsForRun[refKey] || {};
-                    const frozenSid = String(slot.frozenUploadSessionId || "").trim();
-                    if (!frozenSid) continue;
+            const frozenUploads = listRhFrozenImageUploads(rows, uploadsForRun);
+            if (frozenUploads.length > 0 && (!isInWebView() || !photoshop.commands?.cloneUploadSession)) {
+                throw new Error("捕获图缓存无法读取，请重新捕获图像");
+            }
+            const clonedSessionIds = [];
+            try {
+                for (const frozen of frozenUploads) {
+                    const label = `图${frozen.imageIndex + 1}`;
                     try {
-                        const renewed = await photoshop.commands.cloneUploadSession(frozenSid);
+                        const renewed = await photoshop.commands.cloneUploadSession(frozen.frozenSessionId);
                         const renewedSid = String(renewed?.uploadSessionId || "").trim();
-                        if (!renewedSid) continue;
+                        if (!renewedSid) throw new Error("未返回新的图像会话");
+                        clonedSessionIds.push(renewedSid);
+                        const slot = frozen.record || {};
                         uploadsForRun = {
                             ...uploadsForRun,
-                            [refKey]: {
+                            [frozen.key]: {
                                 ...slot,
                                 uploadSessionId: renewedSid,
+                                frozenUploadSessionId: renewedSid,
+                                __ownedRunUploadSessionId: renewedSid,
                                 base64: "",
                                 mimeType: slot.mimeType || renewed?.mimeType || "image/png",
-                                uploadByteLength: slot.uploadByteLength || renewed?.uploadByteLength,
-                                uploadWidth: slot.uploadWidth || renewed?.uploadWidth,
-                                uploadHeight: slot.uploadHeight || renewed?.uploadHeight,
+                                uploadByteLength: slot.uploadByteLength ?? renewed?.uploadByteLength,
+                                uploadWidth: slot.uploadWidth ?? renewed?.uploadWidth,
+                                uploadHeight: slot.uploadHeight ?? renewed?.uploadHeight,
                                 uploadFormat: slot.uploadFormat || renewed?.uploadFormat,
                             },
                         };
                     } catch (e) {
-                        const msg = e && typeof e === "object" && "message" in e ? String(e.message) : String(e);
-                        throw new Error(`参考图会话刷新失败：${row.nodeName || row.fieldName}（${msg}）`);
+                        throw new Error(`${label} 的捕获图缓存已失效，请重新捕获该图像`);
                     }
                 }
-            }
-            const refMode = rhFirstCanvasOrLayerMode(snap);
-            const placeCtx = await recordRhRunPlaceContextAtRunStart(refMode);
-            /** @type {{ left: number, top: number, right: number, bottom: number } | null} */
-            let runSelectionBounds = placeCtx?.bounds ?? null;
-            /** @type {number | null} */
-            let runPlaceDocId = placeCtx?.docId ?? null;
-            /** 运行时仅更新主图（首个 IMAGE 槽位），参考图保持“点击获取时冻结”的数据 */
-            const mainRow = rows.find((row) => row && row.fieldType === "IMAGE");
-            if (!mainRow) {
-                return { ...snap, pendingUploads: uploadsForRun, runSelectionBounds, runPlaceDocId };
-            }
-            const key = rhInputRowKey(mainRow.nodeId, mainRow.fieldName);
-            const slotUp = uploadsForRun[key];
-            const mode = snap.imageModes[key] ?? "canvas";
+                const capturedPlaceCtx = firstRhCapturedPlaceContext(rows, uploadsForRun, snap.imageModes);
+                const refMode = rhFirstCanvasOrLayerMode(snap);
+                const placeCtx = capturedPlaceCtx || await recordRhRunPlaceContextAtRunStart(refMode);
+                /** @type {{ left: number, top: number, right: number, bottom: number } | null} */
+                let runSelectionBounds = placeCtx?.bounds ?? null;
+                /** @type {number | null} */
+                let runPlaceDocId = placeCtx?.docId ?? null;
+                /** 所有 IMAGE 槽位均使用点击捕获时冻结的数据，提交阶段不再读取当前 PS 选区。 */
+                const mainRow = rows.find((row) => row && row.fieldType === "IMAGE");
+                if (!mainRow) {
+                    return { ...snap, pendingUploads: uploadsForRun, runSelectionBounds, runPlaceDocId };
+                }
+                const key = rhInputRowKey(mainRow.nodeId, mainRow.fieldName);
+                const slotUp = uploadsForRun[key];
+                const mode = snap.imageModes[key] ?? "canvas";
 
-            if (mode === "file") {
-                if (maxEdge > 0 && slotUp?.base64 && /^image\//i.test(slotUp.mimeType || "")) {
-                    pushStatus(`正在压缩图像：${mainRow.nodeName || mainRow.fieldName}（长边 ${maxEdge}）...`, 0);
-                    try {
-                        const dataUrl = `data:${slotUp.mimeType || "image/png"};base64,${slotUp.base64}`;
-                        const scaled = await scaleDataUrlToMaxSize(dataUrl, maxEdge);
-                        const raw = stripBase64FromDataUrl(scaled);
-                        uploadsForRun = {
-                            ...uploadsForRun,
-                            [key]: {
-                                ...slotUp,
-                                base64: raw,
-                                uploadByteLength: base64ByteLength(raw),
-                            },
-                        };
-                    } catch (e) {
-                        const m = e && typeof e === "object" && "message" in e ? String(e.message) : String(e);
-                        pushStatus(`图像压缩失败：${m}`, 5000);
+                if (mode === "file") {
+                    if (maxEdge > 0 && slotUp?.base64 && /^image\//i.test(slotUp.mimeType || "")) {
+                        pushStatus(`正在压缩图像：${mainRow.nodeName || mainRow.fieldName}（长边 ${maxEdge}）...`, 0);
+                        try {
+                            const dataUrl = `data:${slotUp.mimeType || "image/png"};base64,${slotUp.base64}`;
+                            const scaled = await scaleDataUrlToMaxSize(dataUrl, maxEdge);
+                            const raw = stripBase64FromDataUrl(scaled);
+                            uploadsForRun = {
+                                ...uploadsForRun,
+                                [key]: {
+                                    ...slotUp,
+                                    base64: raw,
+                                    uploadByteLength: base64ByteLength(raw),
+                                },
+                            };
+                        } catch (e) {
+                            const m = e && typeof e === "object" && "message" in e ? String(e.message) : String(e);
+                            pushStatus(`图像压缩失败：${m}`, 5000);
+                        }
                     }
+                    return { ...snap, pendingUploads: uploadsForRun, runSelectionBounds, runPlaceDocId };
                 }
                 return { ...snap, pendingUploads: uploadsForRun, runSelectionBounds, runPlaceDocId };
+            } catch (err) {
+                for (const sid of clonedSessionIds) {
+                    xiaoliangRhReleaseUploadSession(sid).catch(() => {});
+                }
+                throw err;
             }
-
-            /** 主图为画布/图层时：点击运行前强制重抓主图 */
-            const prevUp = uploadsForRun[key] || {};
-            pushStatus(`正在截取完整图像：${mainRow.nodeName || mainRow.fieldName}…`, 0);
-            const res = await doFullCapture(mode, maxEdge, captureFormat);
-            if (!res?.uploadBase64 && !res?.uploadSessionId) {
-                throw new Error(
-                    `[NO_CAPTURE]${mainRow.nodeName || mainRow.fieldName || key}：无法从画布/图层截取图像（请检查活动文档与选区）`
-                );
-            }
-            let aspectRatio = prevUp.aspectRatio;
-            if (res.bounds && res.bounds.right > res.bounds.left && res.bounds.bottom > res.bounds.top) {
-                aspectRatio = (res.bounds.right - res.bounds.left) / (res.bounds.bottom - res.bounds.top);
-            }
-            if (res.uploadSessionId) {
-                const mimeType = res.mimeType || prevUp.mimeType || "image/png";
-                uploadsForRun = {
-                    ...uploadsForRun,
-                    [key]: {
-                        ...prevUp,
-                        uploadSessionId: res.uploadSessionId,
-                        base64: "",
-                        fileName: rhCaptureFileName("ps-capture", mimeType),
-                        mimeType,
-                        previewBase64: res.previewBase64 ?? prevUp.previewBase64,
-                        aspectRatio: aspectRatio ?? prevUp.aspectRatio,
-                        uploadWidth: res.uploadWidth ?? prevUp.uploadWidth,
-                        uploadHeight: res.uploadHeight ?? prevUp.uploadHeight,
-                        uploadFormat: res.uploadFormat ?? prevUp.uploadFormat,
-                        uploadByteLength: res.uploadByteLength ?? prevUp.uploadByteLength,
-                    },
-                };
-            } else {
-                const raw = stripBase64FromDataUrl(res.uploadBase64);
-                const mimeType = res.mimeType || prevUp.mimeType || "image/png";
-                uploadsForRun = {
-                    ...uploadsForRun,
-                    [key]: {
-                        ...prevUp,
-                        base64: raw,
-                        fileName: rhCaptureFileName("ps-capture", mimeType),
-                        mimeType,
-                        previewBase64: res.previewBase64 ?? prevUp.previewBase64,
-                        aspectRatio: aspectRatio ?? prevUp.aspectRatio,
-                        uploadWidth: res.uploadWidth ?? prevUp.uploadWidth,
-                        uploadHeight: res.uploadHeight ?? prevUp.uploadHeight,
-                        uploadFormat: res.uploadFormat ?? prevUp.uploadFormat,
-                        uploadByteLength: res.uploadByteLength ?? base64ByteLength(raw) ?? prevUp.uploadByteLength,
-                    },
-                };
-            }
-            return { ...snap, pendingUploads: uploadsForRun, runSelectionBounds, runPlaceDocId };
         },
         [pushStatus]
     );
@@ -1191,22 +1281,27 @@ export function RhWorkPanel({
         kind: "single",
         apiKeyTrim,
         webappIdTrim,
+        baseUrl: selectedBaseUrl,
+        resourceType: appMeta?.resourceType,
         appMetaName: appMeta?.name || "—",
         apiKeyMode: apiKeyMode === "consumer" ? "consumer" : "enterprise",
         apiKeyModeLabel,
         normalizedRows: normalizedRows.map((r) => (r ? { ...r } : r)),
         fieldValues: { ...fieldValues },
         pendingUploads: clonePendingUploads(pendingUploads),
-        imageModes: {},
+        imageModes: { ...imageModes },
         mediaRows: [...mediaRows],
         imageLongEdgeMax,
         uploadImageFormat: uploadImageFormatValue,
-    }), [apiKeyTrim, webappIdTrim, appMeta, apiKeyMode, apiKeyModeLabel, normalizedRows, fieldValues, pendingUploads, mediaRows, imageLongEdgeMax, uploadImageFormatValue]);
+    }), [apiKeyTrim, webappIdTrim, selectedBaseUrl, appMeta, apiKeyMode, apiKeyModeLabel, normalizedRows, fieldValues, pendingUploads, imageModes, mediaRows, imageLongEdgeMax, uploadImageFormatValue]);
 
     const runRhPreflight = useCallback(async (snap, uploadInfo, runningCountForWarn = 0) => {
         if (!snap?.apiKeyTrim) return { ok: false, message: "请先在「设置」中填写 API Key" };
-        if (!snap?.webappIdTrim) return { ok: false, message: "请先在工作台顶部选择 AI 应用" };
-        if (!Array.isArray(snap.normalizedRows) || snap.normalizedRows.length === 0) {
+        if (!snap?.webappIdTrim) return { ok: false, message: "请先在工作台顶部选择 AI 应用 / 工作流" };
+        if (
+            (!Array.isArray(snap.normalizedRows) || snap.normalizedRows.length === 0) &&
+            normalizeRhResourceType(snap.resourceType) !== RH_RESOURCE_WORKFLOW
+        ) {
             return { ok: false, message: "请等待应用加载完成" };
         }
         const mediaCheck = validateRhMediaReady(snap.normalizedRows, snap.fieldValues, snap.pendingUploads, snap.imageModes);
@@ -1216,7 +1311,8 @@ export function RhWorkPanel({
         const token = getEffectiveResultFolderToken(RESULT_WORKBENCH_RUNNINGHUB);
         if (token) {
             try {
-                await fs.getEntryForPersistentToken(token);
+                const entry = await fs.getEntryForPersistentToken(token);
+                if (!entry) return { ok: false, message: "回图文件夹授权已失效，请重新选择回图文件夹" };
             } catch (_) {
                 return { ok: false, message: "回图文件夹授权已失效，请重新选择回图文件夹" };
             }
@@ -1225,9 +1321,10 @@ export function RhWorkPanel({
             if (!folder) return { ok: false, message: "无法访问默认回图缓存文件夹" };
         }
         try {
-            await photoshop.app.getActiveDocument();
+            const doc = await photoshop.app.getActiveDocument();
+            if (!doc) return { ok: false, message: "请先打开 Photoshop 文档" };
         } catch (_) {
-            return { ok: false, message: "请先打开一个 PS 文档" };
+            return { ok: false, message: "请先打开 Photoshop 文档" };
         }
         const warn = buildRhUploadWarning(uploadInfo, runningCountForWarn);
         return { ok: true, warning: warn };
@@ -1238,6 +1335,7 @@ export function RhWorkPanel({
         setTaskIdLast,
         setNodeErrors,
         setRunError,
+        webappIdTrimRef,
         resultRefreshRef,
         rhAccountCostBaselineRef,
         autoReturnEnabled,
@@ -1303,6 +1401,7 @@ export function RhWorkPanel({
     );
 
     const loadDefinition = useCallback(async () => {
+        const seq = ++loadDefSeqRef.current;
         setLoadError("");
         setRunError("");
         if (!apiKeyTrim) {
@@ -1310,14 +1409,19 @@ export function RhWorkPanel({
             return;
         }
         if (!webappIdTrim) {
-            setLoadError("请先在设置中填写 WebAppId（应用 ID）");
+            setLoadError("请先在设置中填写 AI 应用 / 工作流 ID");
             return;
         }
         setLoadingDef(true);
         try {
-            const def = await fetchAiAppInputs(RH_DEFAULT_BASE_URL, apiKeyTrim, webappIdTrim, { timeoutMs: 15000 });
+            const def = await fetchRhResourceInputs(selectedBaseUrl, apiKeyTrim, webappIdTrim, {
+                timeoutMs: 15000,
+                resourceType: selectedResourceType,
+            });
+            if (seq !== loadDefSeqRef.current) return;
             const list = normalizeRhInputList(def.inputs);
-            setAppMeta({ name: def.name, description: def.description });
+            const retainedUploads = retainRhImageUploadsForDefinition(normalizedRowsRef.current, list, pendingUploadsRef.current);
+            setAppMeta({ name: def.name, description: def.description, resourceType: def.resourceType });
             setRows(def.inputs);
             const init = {};
             for (const r of list) {
@@ -1325,7 +1429,7 @@ export function RhWorkPanel({
                 const key = rhInputRowKey(r.nodeId, r.fieldName);
                 /** IMAGE 不使用接口默认远程 URL，仅走本地画布/图层/文件 */
                 if (r.fieldType === "IMAGE") {
-                    init[key] = "";
+                    init[key] = retainedUploads[key]?.previewBase64 || "";
                     continue;
                 }
                 if (r.fieldType === "LIST") {
@@ -1351,18 +1455,23 @@ export function RhWorkPanel({
             for (const r of list) {
                 if (!r || !isRhNumericFieldTypeUpper(r.fieldType)) continue;
                 const key = rhInputRowKey(r.nodeId, r.fieldName);
-                init[key] = xlrhClampNumericRowValue(r, init[key]);
+                const rawVal = init[key] !== "" && init[key] != null
+                    ? init[key]
+                    : parseNumericDefaultFromFieldData(r.fieldData);
+                init[key] = rawVal != null && rawVal !== "" ? xlrhClampNumericRowValue(r, rawVal) : "";
             }
             setFieldValues(init);
-            setPendingUploads({});
+            releaseDroppedUploadSessions(pendingUploadsRef.current, retainedUploads);
+            setPendingUploads(retainedUploads);
             setTaskIdLast("");
             setNodeErrors([]);
             if (setSavedApps) {
-                setSavedApps((prev) => computeAddOrUpdate(Array.isArray(prev) ? prev : [], webappIdTrim, def.name, def.coverUrl, def.iconUrl, def.inputs));
+                setSavedApps((prev) => computeAddOrUpdate(Array.isArray(prev) ? prev : [], webappIdTrim, def.name, def.coverUrl, def.iconUrl, def.inputs, def.resourceType, selectedBaseUrl));
             }
-            loadedDefSigRef.current = `${apiKeyTrim}\0${webappIdTrim}`;
-            pushStatus(`已加载应用：${def.name}`, 3500);
+            loadedDefSigRef.current = definitionSignature;
+            pushStatus(`已加载${def.resourceType === RH_RESOURCE_WORKFLOW ? "工作流" : "应用"}：${def.name}`, 3500);
         } catch (e) {
+            if (seq !== loadDefSeqRef.current) return;
             const msg = e && typeof e === "object" && "message" in e ? String(e.message) : String(e);
             const isCancelled = /取消|cancelled|aborted/i.test(msg);
             if (!isCancelled) {
@@ -1375,11 +1484,17 @@ export function RhWorkPanel({
                 setAppMeta(null);
                 setRows([]);
                 setFieldValues({});
+                setPendingUploads((prev) => {
+                    releaseDroppedUploadSessions(prev, {});
+                    return {};
+                });
             }
         } finally {
-            setLoadingDef(false);
+            if (seq === loadDefSeqRef.current) {
+                setLoadingDef(false);
+            }
         }
-    }, [apiKeyTrim, webappIdTrim, pushStatus, setSavedApps]);
+    }, [apiKeyTrim, webappIdTrim, selectedBaseUrl, selectedResourceType, definitionSignature, pushStatus, setSavedApps]);
 
     const loadDefRef = useRef(loadDefinition);
     loadDefRef.current = loadDefinition;
@@ -1396,15 +1511,18 @@ export function RhWorkPanel({
             loadedDefSigRef.current = "";
             return;
         }
-        const sig = `${apiKeyTrim}\0${webappIdTrim}`;
-        if (loadedDefSigRef.current === sig) return;
+        if (loadedDefSigRef.current === definitionSignature) return;
         void loadDefRef.current();
-    }, [isActiveProduct, apiKeyTrim, webappIdTrim]);
+    }, [isActiveProduct, apiKeyTrim, webappIdTrim, definitionSignature]);
 
     useEffect(() => {
         if (lastDefinitionRefreshTickRef.current === definitionRefreshTick) return;
         lastDefinitionRefreshTickRef.current = definitionRefreshTick;
-        if (!isActiveProduct || !apiKeyTrim || !webappIdTrim) return;
+        if (!isActiveProduct) {
+            loadedDefSigRef.current = "";
+            return;
+        }
+        if (!apiKeyTrim || !webappIdTrim) return;
         loadedDefSigRef.current = "";
         void loadDefRef.current();
     }, [definitionRefreshTick, isActiveProduct, apiKeyTrim, webappIdTrim]);
@@ -1413,6 +1531,8 @@ export function RhWorkPanel({
     useEffect(() => {
         if (!isActiveProduct) return;
         if (!apiKeyTrim || webappIdTrim) return;
+        loadDefSeqRef.current += 1;
+        setLoadingDef(false);
         resetXlrhLoadedAppState({
             loadedDefSigRef,
             setAppMeta,
@@ -1519,10 +1639,13 @@ export function RhWorkPanel({
             return;
         }
         if (!webappIdTrim) {
-            setRunError("请先在工作台顶部选择 AI 应用");
+            setRunError("请先在工作台顶部选择 AI 应用 / 工作流");
             return;
         }
-        if (normalizedRows.length === 0) {
+        if (
+            normalizedRows.length === 0 &&
+            normalizeRhResourceType(appMeta?.resourceType) !== RH_RESOURCE_WORKFLOW
+        ) {
             setRunError("请等待应用加载完成");
             return;
         }
@@ -1549,12 +1672,14 @@ export function RhWorkPanel({
         }
         setRhSubmitBusy(true);
         let docName = "未命名";
+        let resolved = null;
+        let runEnqueued = false;
         try {
             try {
                 const doc = await photoshop.app.getActiveDocument();
                 docName = doc?.name ?? "未命名";
             } catch (_) {}
-            const resolved = await resolveFullCapturesForSnapshot(snap);
+            resolved = await resolveFullCapturesForSnapshot(snap);
             const uploadPayloadCheck = validateRhImageUploadPayloadReady(
                 resolved.normalizedRows,
                 resolved.pendingUploads
@@ -1583,8 +1708,7 @@ export function RhWorkPanel({
             } else {
                 pushStatus("运行前体检通过", 1800);
             }
-            setPendingUploads(clonePendingUploads(resolvedWithEstimate.pendingUploads));
-            enqueueRun({
+            runEnqueued = enqueueRun({
                 snapshot: resolvedWithEstimate,
                 docName,
                 presetName: appMeta?.name || "—",
@@ -1592,12 +1716,18 @@ export function RhWorkPanel({
                 taskCount: 1,
                 uploadEstimate,
                 apiKeyModeLabel,
-            });
+            }) === true;
         } catch (e) {
             const msg = e && typeof e === "object" && "message" in e ? String(e.message) : String(e);
             setRunError(`截取失败：${msg}`);
             pushStatus(msg, 6000);
         } finally {
+            if (!runEnqueued && resolved?.pendingUploads) {
+                for (const slot of Object.values(resolved.pendingUploads)) {
+                    const ownedSid = String(slot?.__ownedRunUploadSessionId || "").trim();
+                    if (ownedSid) xiaoliangRhReleaseUploadSession(ownedSid).catch(() => {});
+                }
+            }
             setRhSubmitBusy(false);
         }
     }, [
@@ -1669,14 +1799,19 @@ export function RhWorkPanel({
     const handleRemoveSavedApp = useCallback(
         (appId) => {
             if (!setSavedApps) return;
-            setSavedApps((prev) => {
-                const remainingApps = savedRhAppsWithoutTarget(prev, appId);
-                setWebappId((currentId) => nextRhAppIdAfterRemoval(currentId, appId, remainingApps));
-                return remainingApps;
-            });
-            pushStatus("已从应用列表移除", 2500);
+            const currentApps = Array.isArray(savedAppsRef.current) ? savedAppsRef.current : [];
+            const remainingApps = savedRhAppsWithoutTarget(currentApps, appId);
+            const nextId = nextRhAppIdAfterRemoval(webappIdTrimRef.current, appId, remainingApps);
+            const nextApp = remainingApps.find((app) => String(app?.webappId || "") === String(nextId || ""));
+            const nextSite = nextApp
+                ? rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(nextApp))
+                : "";
+            setSavedApps((prev) => savedRhAppsWithoutTarget(prev, appId));
+            setWebappId(nextId);
+            if (nextSite && typeof setApiKeySite === "function") setApiKeySite(nextSite);
+            pushStatus("已从 AI 应用 / 工作流列表移除", 2500);
         },
-        [setSavedApps, setWebappId, pushStatus]
+        [setApiKeySite, setSavedApps, setWebappId, pushStatus]
     );
 
     const applyRhPresetPayload = useCallback(
@@ -1685,7 +1820,11 @@ export function RhWorkPanel({
             const merged = mergeRhPresetApplied(fieldValues, imageModes, p, normalizedRows);
             setFieldValues(merged.fieldValues);
             setImageModes(merged.imageModes);
-            setPendingUploads((prevUploads) => clearRhMediaUploads(prevUploads, mediaRows));
+            setPendingUploads((prevUploads) => {
+                const nextUploads = clearRhMediaUploads(prevUploads, mediaRows);
+                releaseDroppedUploadSessions(prevUploads, nextUploads);
+                return nextUploads;
+            });
             pushStatus("已切换预设；图片/音视频请重新截取或选择文件", 4500);
         },
         [normalizedRows, fieldValues, imageModes, mediaRows, pushStatus]
@@ -1710,26 +1849,27 @@ export function RhWorkPanel({
 
     const commitRhPresetSave = useCallback(
         (name) => {
-            const savedPreset = addRhAppPreset(webappIdTrim, xlrhPresetSnapshot(name, fieldValues, imageModes));
+            const savedPreset = addRhAppPreset(webappIdTrim, xlrhPresetSnapshot(name, fieldValues, imageModes, normalizedRows));
             xlrhRefreshPresetList(setRhPresetListTick);
             if (savedPreset?.id) setSelectedRhPresetId(savedPreset.id);
             pushStatus("已新增预设（不含大图）", 3500);
             setRhSavePresetOpen(false);
         },
-        [webappIdTrim, fieldValues, imageModes, pushStatus]
+        [webappIdTrim, fieldValues, imageModes, normalizedRows, pushStatus]
     );
 
     const handleOverwriteRhPreset = useCallback(() => {
         const blocked = xlrhPresetBlocker({ action: "overwrite", webappIdTrim, rowCount: normalizedRows.length, presetId: selectedRhPresetId });
         if (blocked) return pushStatus(blocked.text, blocked.ms);
-        const ok = updateRhAppPreset(webappIdTrim, selectedRhPresetId, { fieldValues, imageModes });
+        const snap = xlrhPresetSnapshot("", fieldValues, imageModes, normalizedRows);
+        const ok = updateRhAppPreset(webappIdTrim, selectedRhPresetId, { fieldValues: snap.fieldValues, imageModes: snap.imageModes });
         if (!ok) {
             pushStatus("覆盖失败：预设可能已被删除", 4000);
             return;
         }
         xlrhRefreshPresetList(setRhPresetListTick);
         pushStatus("已用当前参数覆盖所选预设", 3500);
-    }, [webappIdTrim, normalizedRows.length, selectedRhPresetId, fieldValues, imageModes, pushStatus]);
+    }, [webappIdTrim, normalizedRows, selectedRhPresetId, fieldValues, imageModes, pushStatus]);
 
     const handleRequestDeleteRhPreset = useCallback(() => {
         const blocked = xlrhPresetBlocker({ action: "delete", webappIdTrim, rowCount: normalizedRows.length, presetId: selectedRhPresetId });
@@ -1750,30 +1890,26 @@ export function RhWorkPanel({
         !loadingDef && Boolean(apiKeyTrim) && Boolean(webappIdTrim) && normalizedRows.length > 0;
 
     const CaptureIcon = () => (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect>
-            <line x1="7" y1="2" x2="7" y2="8"></line>
-            <line x1="17" y1="2" x2="17" y2="8"></line>
-            <line x1="2" y1="15" x2="8" y2="15"></line>
-            <line x1="16" y1="15" x2="22" y2="15"></line>
-            <circle cx="12" cy="10" r="3"></circle>
-            <line x1="8" y1="22" x2="16" y2="22"></line>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+            <circle cx="12" cy="13" r="4" />
         </svg>
     );
 
     const SettingsIcon = () => (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
-            <circle cx="12" cy="12" r="3"></circle>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <circle cx="9" cy="7" r="2" fill="currentColor" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+            <circle cx="15" cy="17" r="2" fill="currentColor" />
         </svg>
     );
 
     const QueueIcon = () => (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M6 2H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"></path>
-            <path d="M18 2h2a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-2"></path>
-            <path d="M6 17a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2"></path>
-            <line x1="6" y1="12" x2="18" y2="12"></line>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <polygon points="12 2 2 7 12 12 22 7 12 2" />
+            <polyline points="2 17 12 22 22 17" />
+            <polyline points="2 12 12 17 22 12" />
         </svg>
     );
 
@@ -1796,6 +1932,8 @@ export function RhWorkPanel({
         param: true,
         queue: true,
     });
+    const [showQueueDetail, setShowQueueDetail] = useState(true);
+    const [rhPresetNameDraft, setRhPresetNameDraft] = useState("");
 
     const toggleCard = (cardName) => {
         setCardOpenStates((prev) => ({
@@ -1804,140 +1942,281 @@ export function RhWorkPanel({
         }));
     };
 
-    return (
-        <div className="rh-work" ref={rhWorkRootRef}>
-            {squareSelectionWarningDialog}
-            <div className="rh-work-toolbar">
-                <RhWorkbenchAppSelect
-                    savedApps={savedApps}
-                    webappId={webappId}
-                    setWebappId={setWebappId}
-                    onOpenSettings={onOpenSettings}
-                    onRemoveSavedApp={setSavedApps ? handleRemoveSavedApp : undefined}
-                    disabled={!apiKeyTrim}
-                    active={isActiveProduct}
-                />
-            </div>
+    const primaryImageRow = imageRows[0] || null;
+    const extraImageRows = imageRows.slice(1);
+    const primaryImageKey = primaryImageRow ? rhInputRowKey(primaryImageRow.nodeId, primaryImageRow.fieldName) : "";
 
-            <div className="rh-run-section">
-                <button
-                    className={`rh-run-btn ${rhRunButtonBusy ? "running" : ""}`}
-                    disabled={
-                        !apiKeyTrim ||
-                        !webappIdTrim ||
-                        !rhCanSubmitAnotherRun ||
-                        loadError ||
-                        runError
-                    }
-                    onClick={
-                        batchQueue.length > 0
-                            ? () => handleRunBatch(batchQueue)
-                            : handleRunSingle
-                    }
-                >
-                    {rhRunButtonBusy ? (
-                        <>
-                            <div
-                                className="rh-run-btn-spinner"
-                                style={{
-                                    width: "20px",
-                                    height: "20px",
-                                    border: "2px solid rgba(255,255,255,0.3)",
-                                    borderTopColor: "#fff",
-                                    borderRadius: "50%",
-                                    animation: "spin 1s linear infinite",
-                                }}
+    const handleQuickSelectSavedApp = useCallback((appItem) => {
+        if (!appItem?.webappId) return;
+        const nextSite = rhSiteFromBaseUrl(rhBaseUrlFromSavedApp(appItem));
+        if (nextSite && typeof setApiKeySite === "function") setApiKeySite(nextSite);
+        setRunError("");
+        setWebappId(String(appItem.webappId));
+    }, [setApiKeySite, setWebappId]);
+
+    useEffect(() => {
+        setRunError("");
+    }, [webappIdTrim]);
+
+    const rhPresetSaveDialog = rhSavePresetOpen && typeof document !== "undefined" && document.body
+        ? ReactDOM.createPortal(
+            <div className="xl-popup-overlay" onClick={() => setRhSavePresetOpen(false)}>
+                <div className="xl-popup-dialog" role="dialog" aria-modal="true" aria-label="保存参数预设" onClick={(e) => e.stopPropagation()}>
+                    <div className="xl-popup-title">保存参数预设</div>
+                    <div className="xl-popup-subtitle">保存当前应用的参数值（不含大图）</div>
+                    <div className="xl-popup-body">
+                        <div className="xl-input-wrapper">
+                            <input
+                                className="xl-input-field"
+                                type="text"
+                                value={rhPresetNameDraft}
+                                onChange={(e) => setRhPresetNameDraft(e.target.value)}
+                                placeholder="输入预设名称"
+                                autoFocus
                             />
-                            {rhRunningCount >= RH_MAX_CONCURRENT ? "并发已满" : "提交中..."}
-                        </>
-                    ) : rhIsRunning ? (
-                        <>
-                            <PlayIcon />
-                            继续运行 ({rhRunningCount}/{RH_MAX_CONCURRENT})
-                        </>
-                    ) : (
-                        <>
-                            <PlayIcon />
-                            开始运行
-                        </>
-                    )}
-                </button>
-                
-                <div className="rh-upload-status-bar">
-                    <div className="rh-status-text">
-                        {rhIsRunning ? (rhOpState.statusText || "正在处理...") : (rhOpState.statusText || "就绪")}
+                        </div>
                     </div>
-                    <div className="rh-progress-bar">
-                        <div
-                            className="rh-progress-fill"
-                            style={{ width: `${rhIsRunning ? rhOpState.progress : 0}%` }}
-                        />
+                    <div className="xl-popup-actions">
+                        <button type="button" className="xl-btn xl-btn-secondary" onClick={() => setRhSavePresetOpen(false)}>取消</button>
+                        <button
+                            type="button"
+                            className="xl-btn xl-btn-primary"
+                            onClick={() => {
+                                const name = String(rhPresetNameDraft || "").trim() || `预设 ${rhPresetOptions.length + 1}`;
+                                commitRhPresetSave(name);
+                                setRhPresetNameDraft("");
+                            }}
+                        >
+                            保存
+                        </button>
                     </div>
                 </div>
-                
-                {!rhIsRunning &&
-                    ((!apiKeyTrim || !webappIdTrim) || loadError || runError) && (
-                        <div className="rh-status-text" style={{ color: "#e74c3c" }}>
-                            {loadError ||
-                                runError ||
-                                (!apiKeyTrim
-                                    ? "请先在「设置」中填写 API Key。"
-                                    : "请先选择 AI 应用。")}
-                        </div>
-                    )}
-            </div>
+            </div>,
+            document.body
+        )
+        : null;
 
-            <div className="rh-work-cards">
-                <div className={`xlrh-card rh-capture-card ${!cardOpenStates.capture ? "is-collapsed" : ""}`}>
-                    <div 
-                        className="card-header" 
-                        onClick={() => toggleCard("capture")}
-                    >
-                        <span className="header-title">
-                            <span className="title-icon">📸</span>
-                            捕获图像
-                        </span>
-                        <div className={`collapse-arrow ${cardOpenStates.capture ? "expanded" : "collapsed"}`}>
-                            <span className="arrow-icon"></span>
-                        </div>
+    const rhPresetDeleteDialog = rhDeletePresetConfirmOpen && typeof document !== "undefined" && document.body
+        ? ReactDOM.createPortal(
+            <div className="xl-popup-overlay" onClick={() => setRhDeletePresetConfirmOpen(false)}>
+                <div className="xl-popup-dialog" role="dialog" aria-modal="true" aria-label="删除参数预设" onClick={(e) => e.stopPropagation()}>
+                    <div className="xl-popup-title">删除当前参数预设？</div>
+                    <div className="xl-popup-subtitle">删除后不可恢复</div>
+                    <div className="xl-popup-actions">
+                        <button type="button" className="xl-btn xl-btn-secondary" onClick={() => setRhDeletePresetConfirmOpen(false)}>取消</button>
+                        <button type="button" className="xl-btn xl-btn-primary" onClick={confirmDeleteRhPreset}>确认删除</button>
                     </div>
-                    <div className={`card-content ${!cardOpenStates.capture ? "collapsed" : ""}`}>
+                </div>
+            </div>,
+            document.body
+        )
+        : null;
+
+    return (
+        <div className="rh-work arch3-workbench" ref={rhWorkRootRef}>
+            {squareSelectionWarningDialog}
+            {rhPresetSaveDialog}
+            {rhPresetDeleteDialog}
+
+            {/* Asymmetric Bento Grid (Left Main Image Capture + Right App & Run Controls) */}
+            <div className="arch3-bento-grid">
+                <div className="arch3-bento-tile arch3-bento-capture">
+                    <div className="arch3-bento-head">
+                        <span className="arch3-bento-label"><CaptureIcon /><span>主图输入</span></span>
+                        {imageRows.length > 0 && <span className="arch3-bento-count-tag">{imageRows.length} 槽</span>}
+                    </div>
+                    <div className="arch3-bento-capture-body">
                         {loadingDef ? (
-                            <p className="rh-field-empty">加载中...</p>
-                        ) : imageRows.length === 0 ? (
-                            <p className="rh-field-empty">暂无图片输入</p>
+                            <div className="arch3-bento-empty-capture">加载节点中…</div>
+                        ) : primaryImageRow ? (
+                            <RhImagePreviewField
+                                label="图1"
+                                pending={pendingUploads[primaryImageKey]}
+                                busy={capturingImageKey === primaryImageKey}
+                                onCapture={() => handleRhImageCapture(primaryImageRow, 0)}
+                                onClear={() => handleRhImageClear(primaryImageRow)}
+                                minPreviewHeight={114}
+                            />
                         ) : (
-                            imageRows.map((row, index) => {
-                                const key = rhInputRowKey(row.nodeId, row.fieldName);
-                                return (
-                                    <RhImagePreviewField
-                                        key={key}
-                                        label={`图${index + 1}`}
-                                        pending={pendingUploads[key]}
-                                        busy={capturingImageKey === key}
-                                        onCapture={() => handleRhImageCapture(row, index)}
-                                        onClear={() => handleRhImageClear(row)}
-                                    />
-                                );
-                            })
+                            <div className="arch3-bento-empty-capture">当前应用无需图片输入</div>
                         )}
                     </div>
                 </div>
 
+                <div className="arch3-bento-right">
+                    <div className="arch3-bento-tile arch3-bento-spec">
+                        <RhWorkbenchAppSelect
+                            savedApps={savedApps}
+                            webappId={webappId}
+                            setWebappId={setWebappId}
+                            setApiKeySite={setApiKeySite}
+                            onOpenSettings={onOpenSettings}
+                            onRemoveSavedApp={setSavedApps ? handleRemoveSavedApp : undefined}
+                            disabled={!apiKeyTrim && !hasAnyApiKey}
+                            active={isActiveProduct}
+                        />
+                        <div className="arch3-bento-meta-row">
+                            <span>并发 {rhRunningCount}/{RH_MAX_CONCURRENT}</span>
+                            <span className="arch3-bento-meta-val">{paramRows.length} 项参数</span>
+                        </div>
+                    </div>
+
+                    <div className="arch3-bento-tile arch3-bento-action">
+                        <button
+                            className={`rh-run-btn arch3-bento-run-btn ${rhRunButtonBusy ? "running" : ""}`}
+                            disabled={
+                                !apiKeyTrim ||
+                                !webappIdTrim ||
+                                !rhCanSubmitAnotherRun ||
+                                !!loadError
+                            }
+                            onClick={
+                                batchQueue.length > 0
+                                    ? () => handleRunBatch(batchQueue)
+                                    : handleRunSingle
+                            }
+                        >
+                            {rhRunButtonBusy ? (
+                                <>
+                                    <div
+                                        className="rh-run-btn-spinner"
+                                        style={{
+                                            width: "16px",
+                                            height: "16px",
+                                            border: "2px solid rgba(20,17,11,0.3)",
+                                            borderTopColor: "#14110b",
+                                            borderRadius: "50%",
+                                        }}
+                                    />
+                                    {rhRunningCount >= RH_MAX_CONCURRENT ? "并发已满" : "提交中..."}
+                                </>
+                            ) : rhIsRunning ? (
+                                <>
+                                    <PlayIcon />
+                                    继续运行 ({rhRunningCount}/{RH_MAX_CONCURRENT})
+                                </>
+                            ) : (
+                                <>
+                                    <PlayIcon />
+                                    立即运行
+                                </>
+                            )}
+                        </button>
+                        <div className="rh-progress-bar">
+                            <div
+                                className="rh-progress-fill"
+                                style={{ width: `${rhIsRunning ? rhOpState.progress : 0}%` }}
+                            />
+                        </div>
+                        <div className="arch3-bento-meta-row">
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {rhIsRunning ? (rhOpState.statusText || "正在处理...") : (rhOpState.statusText || "就绪")}
+                            </span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            {((!apiKeyTrim || !webappIdTrim) || loadError || runError) && (
+                <div className="arch3-status-strip">
+                    <div className="arch3-status-error">
+                        {loadError ||
+                            runError ||
+                            (!apiKeyTrim
+                                ? "请先在「设置」中填写 API Key。"
+                                : "请先选择 AI 应用 / 工作流。")}
+                    </div>
+                </div>
+            )}
+
+            {/* Extra Image Inputs (图2, 图3...) below Bento Grid */}
+            {extraImageRows.length > 0 && (
+                <div className="arch3-multiref-card">
+                    <div className="arch3-multiref-grid">
+                        {extraImageRows.map((row, idx) => {
+                            const key = rhInputRowKey(row.nodeId, row.fieldName);
+                            return (
+                                <RhImagePreviewField
+                                    key={key}
+                                    label={`图${idx + 2}`}
+                                    pending={pendingUploads[key]}
+                                    busy={capturingImageKey === key}
+                                    onCapture={() => handleRhImageCapture(row, idx + 1)}
+                                    onClear={() => handleRhImageClear(row)}
+                                    minPreviewHeight={68}
+                                />
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
+
+            {/* Audio / Video Media Inputs */}
+            {extraMediaRows.length > 0 && (
+                <div className="arch3-multiref-card">
+                    {extraMediaRows.map((row) => {
+                        const key = rhInputRowKey(row.nodeId, row.fieldName);
+                        const pending = pendingUploads[key];
+                        const remoteVal = String(Object.prototype.hasOwnProperty.call(fieldValues, key) ? (fieldValues[key] ?? "") : (row.fieldValue ?? "")).trim();
+                        const displayFile = pending?.fileName || (remoteVal && !remoteVal.startsWith("data:") ? remoteVal : "未选择文件");
+                        const kindLabel = row.fieldType === "AUDIO" ? "音频" : "视频";
+                        const titleText = row.description || row.nodeName || row.fieldName || kindLabel;
+                        return (
+                            <div key={key} className="rh-param-row" style={{ marginBottom: 6 }}>
+                                <div className="rh-param-label" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                                    <span>{kindLabel} · {titleText}</span>
+                                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                                        <button type="button" className="arch3-mini-pill-btn" onClick={() => handleRhMediaFilePick(row)}>选择文件</button>
+                                        {(pending || remoteVal) && (
+                                            <button type="button" className="arch3-mini-pill-btn" onClick={() => handleRhMediaClear(row)}>清除</button>
+                                        )}
+                                    </div>
+                                </div>
+                                <div style={{ fontSize: 11, opacity: 0.78, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{displayFile}</div>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
+
+            <div className="rh-work-cards">
+                {/* 3. Node Parameters Card + Quick Parameter Presets */}
                 <div className={`xlrh-card rh-param-card ${!cardOpenStates.param ? "is-collapsed" : ""}`}>
-                    <div 
-                        className="card-header" 
+                    <div
+                        className="card-header"
                         onClick={() => toggleCard("param")}
                     >
                         <span className="header-title">
-                            <span className="title-icon">⚙️</span>
-                            参数设置
+                            <span className="title-icon"><SettingsIcon /></span>
+                            <span>参数设置 {paramRows.length > 0 ? `(${paramRows.length})` : ""}</span>
                         </span>
                         <div className={`collapse-arrow ${cardOpenStates.param ? "expanded" : "collapsed"}`}>
                             <span className="arrow-icon"></span>
                         </div>
                     </div>
                     <div className={`card-content ${!cardOpenStates.param ? "collapsed" : ""}`}>
+                        {normalizedRows.length > 0 && (
+                            <div className="arch3-rh-preset-bar">
+                                {rhPresetOptions.map((preset) => (
+                                    <button
+                                        key={preset.id}
+                                        type="button"
+                                        className={`arch3-mini-pill-btn ${selectedRhPresetId === preset.id ? "is-active" : ""}`}
+                                        onClick={() => handleRhPresetDropdownChange(preset.id)}
+                                        title={`应用预设：${preset.name}`}
+                                    >
+                                        {preset.name}
+                                    </button>
+                                ))}
+                                <button type="button" className="arch3-mini-pill-btn" onClick={() => { setRhPresetNameDraft(""); handleAddRhPreset(); }}>+ 存预设</button>
+                                {selectedRhPresetId && (
+                                    <>
+                                        <button type="button" className="arch3-mini-pill-btn" onClick={handleOverwriteRhPreset}>覆盖</button>
+                                        <button type="button" className="arch3-mini-pill-btn" onClick={handleRequestDeleteRhPreset}>删除</button>
+                                    </>
+                                )}
+                            </div>
+                        )}
                         <div className="rh-param-card-stack">
                             <div className="rh-work-fields rh-param-fields">
                                 {loadingDef ? (
@@ -1959,49 +2238,72 @@ export function RhWorkPanel({
                     </div>
                 </div>
 
+                {/* 4. Architecture 3 Unified Filmstrip + Full Task Queue */}
                 <div className={`xlrh-card rh-queue-card ${!cardOpenStates.queue ? "is-collapsed" : ""}`}>
-                    <div 
-                        className="card-header" 
+                    <div
+                        className="card-header"
                         onClick={() => toggleCard("queue")}
                     >
                         <span className="header-title">
-                            <span className="title-icon">📋</span>
-                            任务队列 {taskRunsForQueue.length > 0 ? `(${taskRunsForQueue.length})` : ""}
+                            <span className="title-icon"><QueueIcon /></span>
+                            <span>实时胶片流与队列 {taskRunsForQueue.length > 0 ? `(${taskRunsForQueue.length})` : ""}</span>
                         </span>
+                        {taskRunsForQueue.length > 0 && (
+                            <button
+                                type="button"
+                                className="arch3-detail-toggle"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCardOpenStates((prev) => ({ ...prev, queue: true }));
+                                    setShowQueueDetail((v) => !v);
+                                }}
+                            >
+                                {showQueueDetail ? "收起明细" : "展开明细"}
+                            </button>
+                        )}
                         <div className={`collapse-arrow ${cardOpenStates.queue ? "expanded" : "collapsed"}`}>
                             <span className="arrow-icon"></span>
                         </div>
                     </div>
                     <div className={`card-content ${!cardOpenStates.queue ? "collapsed" : ""}`}>
-                        <div className="rh-task-queue">
+                        <Arch3TaskFilmstrip
+                            runs={taskRunsForQueue}
+                            defaultPlatform="runninghub"
+                            onRetryPlace={(platform, id) => {
+                                if (onRetrySharedPlace) onRetrySharedPlace(platform, id);
+                                else retryPlaceForRun(id);
+                            }}
+                            onDismiss={(platform, id) => {
+                                if (onDismissSharedRun) onDismissSharedRun(platform, id);
+                                else handleDismissRun(id);
+                            }}
+                        />
+                        <div className={`rh-task-queue ${taskRunsForQueue.length > 0 && !showQueueDetail ? "is-hidden" : ""}`}>
                             {taskRunsForQueue.length === 0 ? (
-                                <div className="rh-task-empty">暂无任务</div>
+                                <div className="rh-task-empty">暂无任务 · 点击上方「立即运行」开始执行</div>
                             ) : (
                                 taskRunsForQueue.map((run) => {
-                                    const platform = run.platform === "forge" ? "forge" : run.platform === "comfy" ? "comfy" : run.platform === "banana" ? "banana" : "runninghub";
+                                    const platform = taskRunPlatform(run, "runninghub");
                                     const isComfyRun = platform === "comfy";
                                     const isForgeRun = platform === "forge";
                                     const isBananaRun = platform === "banana";
-                                    const platformLabel = isForgeRun ? "Forge UI" : isComfyRun ? "Comfy UI" : isBananaRun ? "Banana" : "RunningHub";
-                                    const snap = run.snapshot && typeof run.snapshot === "object" ? run.snapshot : null;
-                                    const appName = isForgeRun ? (run.presetName || "Forge UI") : isComfyRun ? (run.workflowName || "Comfy UI") : isBananaRun ? (`${run.provider || "Banana"} · ${run.model || "Banana"}`) : (snap?.appMetaName || run.presetName || "RunningHub");
-                                    const uploadsForPreview = (isComfyRun || isForgeRun || isBananaRun) ? run.pendingUploads : snap?.pendingUploads;
-                                    const previewBase64 = uploadsForPreview ? Object.values(uploadsForPreview).find((u) => u?.previewBase64)?.previewBase64 : null;
-                                    const submitTime = new Date(run.startTime);
-                                    const timeStr = `${submitTime.getHours().toString().padStart(2, '0')}:${submitTime.getMinutes().toString().padStart(2, '0')}`;
-                                    const elapsedSec = run.elapsedSec != null ? run.elapsedSec : (run.completedAt ? (run.completedAt - run.startTime) / 1000 : 0);
-                                    const elapsedStr = elapsedSec < 60 
-                                        ? `${elapsedSec.toFixed(1)}秒` 
-                                        : `${Math.floor(elapsedSec / 60)}分${(elapsedSec % 60).toFixed(0)}秒`;
-                                    const statusClass = run.status === "running" ? "running" : 
-                                                      run.status === "success" ? (isComfyRun ? "success" : "completed") : 
-                                                      run.status === "error" ? "error" : 
+                                    const platformLabel = taskRunPlatformLabel(platform);
+                                    const snap = taskRunSnapshot(run);
+                                    const appName = taskRunTitle(run, platform);
+                                    const previewBase64 = taskRunPreviewBase64(run, platform);
+                                    const timeStr = taskRunSubmitTime(run);
+                                    const elapsedStr = taskRunElapsedText(run);
+                                    const statusClass = run.status === "running" ? "running" :
+                                                      run.status === "success" ? "success" :
+                                                      run.status === "error" ? "error" :
                                                       run.status === "cancelled" ? "cancelled" :
                                                       run.status === "warning" ? "warning" : "pending";
-                                    const hasPendingPlace = run.placeStatus === "pending";
-                                    const statusText = run.status === "running" ? "运行中" : 
-                                                      run.status === "success" ? (hasPendingPlace ? "已完成 · 待返回" : "已完成") : 
-                                                      run.status === "error" ? "失败" : 
+                                    const hasPendingPlace = run.status !== "running" && run.placeStatus === "pending";
+                                    const canTruncate = taskRunCanTruncate(run, platform);
+                                    const truncateReady = Number(run.readyImageCount || 0) > 0;
+                                    const statusText = run.status === "running" ? "运行中" :
+                                                      run.status === "success" ? (hasPendingPlace ? "已完成 · 待返回" : "已完成") :
+                                                      run.status === "error" ? "失败" :
                                                       run.status === "cancelled" ? "已取消" :
                                                       run.status === "warning" ? "待确认" : "等待中";
 
@@ -2012,14 +2314,16 @@ export function RhWorkPanel({
                                     const keyModeLine = run.apiKeyModeLabel || snap?.apiKeyModeLabel || "";
                                     const errorList = Array.isArray(run.resultDetail?.errors) ? run.resultDetail.errors : [];
                                     const detailLine = (run.status === "error" || run.status === "warning")
-                                        ? String(errorList[0] || run.resultDetail?.message || run.message || "").trim()
+                                        ? String(errorList[0] || run.resultDetail?.message || run.message || run.stageText || "").trim()
                                         : "";
-                                    const stageLine = run.status === "running" ? (run.displayStage || run.stageText || run.message || "") : detailLine;
-                                    const batchTotal = Number(run.batchImageTotal || run.batchTotal || 0);
-                                    const batchLine = (isComfyRun || isForgeRun || isBananaRun) && batchTotal > 1 ? `返回 ${Number(run.batchDone || 0)} 张/共 ${batchTotal} 张` : "";
+                                    const stageLine = run.status === "running"
+                                        ? (run.displayStage || run.stageText || run.message || "")
+                                        : taskQueueErrorText(detailLine);
+                                    const batchTotal = taskRunBatchTotal(run);
+                                    const batchLine = (isComfyRun || isForgeRun || isBananaRun) && batchTotal > 1 ? taskRunBatchText(run) : "";
 
                                     return (
-                                        <div key={run.id} className="rh-task-item">
+                                        <div key={run.id} className={`rh-task-item is-${statusClass}`}>
                                             {previewBase64 && <TaskPreviewThumb src={previewBase64} title="查看任务大图" />}
                                             <div className="rh-task-status-wrapper">
                                                 <div className={`rh-task-status ${statusClass}`}></div>
@@ -2038,7 +2342,7 @@ export function RhWorkPanel({
                                                         <span className="rh-task-stage" title={batchLine}>{batchLine}</span>
                                                     )}
                                                     {stageLine && stageLine !== statusText && (
-                                                        <span className="rh-task-stage" title={stageLine}>{stageLine}</span>
+                                                        <span className="rh-task-stage" title={detailLine || stageLine}>{stageLine}</span>
                                                     )}
                                                     {uploadEstimate && (
                                                         <span className="rh-task-upload-estimate" title={uploadEstimate}>上传 {uploadEstimate}</span>
@@ -2052,6 +2356,19 @@ export function RhWorkPanel({
                                                 </div>
                                             </div>
                                             <div className="rh-task-actions">
+                                            {canTruncate && (
+                                                <button
+                                                    className="rh-task-truncate"
+                                                    disabled={!truncateReady}
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        onTruncateSharedRun?.(platform, run.id);
+                                                    }}
+                                                    title={truncateReady ? `提前截断并回传当前 ${run.readyImageCount} 张图片` : "等待首张图片完成"}
+                                                >
+                                                    截断回图
+                                                </button>
+                                            )}
                                             {hasPendingPlace && (
                                                 <button
                                                     className="rh-task-retry"

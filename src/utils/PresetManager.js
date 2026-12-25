@@ -1,6 +1,7 @@
 import { readCompatLocalStorage, writeCompatLocalStorage } from "./storageKeyCompat.js";
 
 const PRESETS_KEY = "xlrh_prompt_presets_v1";
+const PRESETS_SEEDED_KEY = "xlrh_prompt_presets_seeded_v1";
 const CATEGORIES_KEY = "xlrh_prompt_categories_v1";
 const REFS_KEY = "xlrh_prompt_refs_v1";
 const ORDER_KEY = "xlrh_prompt_order_v1";
@@ -62,12 +63,23 @@ function cleanPreset(raw) {
 
 function readPresetsRaw() {
     const parsed = readJson(PRESETS_KEY, null);
-    if (!Array.isArray(parsed)) return DEFAULT_PRESETS.map((preset) => ({ ...preset }));
+    if (!Array.isArray(parsed)) {
+        const defaults = DEFAULT_PRESETS.map((preset) => ({ ...preset }));
+        writeJson(PRESETS_SEEDED_KEY, true);
+        return defaults;
+    }
     const presets = parsed.map(cleanPreset).filter(Boolean);
-    return presets.length ? presets : DEFAULT_PRESETS.map((preset) => ({ ...preset }));
+    if (presets.length > 0) {
+        writeJson(PRESETS_SEEDED_KEY, true);
+        return presets;
+    }
+    if (readJson(PRESETS_SEEDED_KEY, false) === true) return [];
+    writeJson(PRESETS_SEEDED_KEY, true);
+    return DEFAULT_PRESETS.map((preset) => ({ ...preset }));
 }
 
 function savePresets(presets) {
+    writeJson(PRESETS_SEEDED_KEY, true);
     writeJson(PRESETS_KEY, (presets || []).map(cleanPreset).filter(Boolean));
 }
 
@@ -161,11 +173,12 @@ const PresetManager = {
     remove(id) {
         const targetId = String(id || "");
         const before = readPresetsRaw();
-        savePresets(before.filter((preset) => preset.id !== targetId));
+        const after = before.filter((preset) => preset.id !== targetId);
+        savePresets(after);
         const refs = readRefsMap();
         delete refs[targetId];
         saveRefsMap(refs);
-        return before.length;
+        return after.length;
     },
 
     async loadRefs(id) {
@@ -247,7 +260,14 @@ const PresetManager = {
         }
         savePresets([...additions, ...current]);
         if (Array.isArray(payload.categories)) saveCustomCategories([...readCustomCategories(), ...payload.categories]);
-        if (payload.refs && typeof payload.refs === "object") saveRefsMap({ ...readRefsMap(), ...payload.refs });
+        if (payload.refs && typeof payload.refs === "object" && additions.length > 0) {
+            const addedIds = new Set(additions.map((preset) => preset.id));
+            const nextRefs = { ...readRefsMap() };
+            for (const [id, refEntry] of Object.entries(payload.refs)) {
+                if (addedIds.has(id) && !nextRefs[id]) nextRefs[id] = refEntry;
+            }
+            saveRefsMap(nextRefs);
+        }
         if (payload.order && typeof payload.order === "object") saveOrderMap({ ...readOrderMap(), ...payload.order });
         return { imported: additions.length, skipped: incoming.length - additions.length };
     },

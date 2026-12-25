@@ -13,7 +13,12 @@
     border-radius: 8px;
     background: rgba(8, 12, 20, 0.5);
     color: rgba(255, 255, 255, 0.92);
+    font-family: var(--xlrh-ui-font-family, "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI", Arial, sans-serif);
     transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.xlrh-param-select-box--no-label {
+    grid-template-columns: minmax(0, 1fr);
 }
 
 .xlrh-param-select-box:hover {
@@ -114,6 +119,11 @@
     transition: transform 0.18s ease;
 }
 
+.rh-shell-container.rh-theme-light .xlrh-param-select-caret::before,
+.xlrh-param-select-box.rh-theme-light .xlrh-param-select-caret::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%23334155' d='M0 0h10L5 6z'/%3E%3C/svg%3E");
+}
+
 .xlrh-param-select-caret--open {
     color: rgba(255, 255, 255, 0.94);
 }
@@ -143,6 +153,7 @@
     border-radius: 8px;
     background: rgba(15, 19, 28, 0.98);
     box-shadow: 0 15px 32px rgba(0, 0, 0, 0.34);
+    font-family: var(--xlrh-ui-font-family, "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI", Arial, sans-serif);
     opacity: 0;
     pointer-events: none;
     visibility: hidden;

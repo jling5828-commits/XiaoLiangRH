@@ -52,7 +52,13 @@ export const ContextMenu = ({ visible, x, y, items, onClose }) => {
             event.stopPropagation();
             if (!item || item.disabled || item.separator) return;
             closeMenu();
-            if (typeof item.action === "function") await item.action(item);
+            if (typeof item.action === "function") {
+                try {
+                    await item.action(item);
+                } catch (error) {
+                    console.error("[ContextMenu] action failed:", error);
+                }
+            }
         },
         [closeMenu]
     );

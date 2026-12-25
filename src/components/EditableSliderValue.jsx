@@ -4,20 +4,38 @@ export function EditableSliderValue({ value, onCommit, parseValue, formatValue =
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState("");
     const inputRef = useRef(null);
+    const closedRef = useRef(false);
 
     useEffect(() => {
-        if (editing) inputRef.current?.select?.();
+        if (editing) {
+            closedRef.current = false;
+            inputRef.current?.focus?.();
+            inputRef.current?.select?.();
+        }
     }, [editing]);
 
     const beginEdit = () => {
+        closedRef.current = false;
         setDraft(value == null ? "" : String(value));
         setEditing(true);
     };
 
-    const commit = () => {
-        const next = parseValue ? parseValue(draft) : draft;
+    const cancel = () => {
+        if (closedRef.current) return;
+        closedRef.current = true;
         setEditing(false);
-        if (next !== "" && next != null && !(typeof next === "number" && Number.isNaN(next))) onCommit(next);
+    };
+
+    const commit = () => {
+        if (closedRef.current) return;
+        closedRef.current = true;
+        setEditing(false);
+        const trimmed = String(draft ?? "").trim();
+        if (!trimmed) return;
+        const next = parseValue ? parseValue(trimmed) : trimmed;
+        if (next === "" || next == null) return;
+        if (typeof next === "number" && !Number.isFinite(next)) return;
+        onCommit(next);
     };
 
     if (editing) {
@@ -29,8 +47,14 @@ export function EditableSliderValue({ value, onCommit, parseValue, formatValue =
                 onChange={(event) => setDraft(event.target.value)}
                 onBlur={commit}
                 onKeyDown={(event) => {
-                    if (event.key === "Enter") commit();
-                    if (event.key === "Escape") setEditing(false);
+                    if (event.key === "Enter") {
+                        event.preventDefault();
+                        commit();
+                    }
+                    if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancel();
+                    }
                 }}
             />
         );

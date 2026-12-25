@@ -42,7 +42,7 @@ function resolveBadge(uploadData) {
 
     return {
         kind: "ready",
-        title: refs > 0 ? `主图 + ${refs} 张参考图` : "主图已就绪",
+        title: hasMain ? (refs > 0 ? `主图 + ${refs} 张参考图` : "主图已就绪") : `${refs} 张参考图`,
     };
 }
 

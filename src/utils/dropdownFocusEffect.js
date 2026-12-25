@@ -24,7 +24,6 @@ const SELECTORS = [
     ".context-menu",
     ".channel-select-wrap.open",
     ".channel-select-dropdown",
-    "select:focus",
 ];
 
 let installed = false;

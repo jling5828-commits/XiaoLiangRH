@@ -25,8 +25,7 @@ function readU32BE(bytes, offset) {
     );
 }
 
-function isPng(bytes, mime) {
-    if (String(mime || "").toLowerCase() === "image/png") return true;
+function isPng(bytes) {
     return bytes.length >= 8 &&
         byteAt(bytes, 0) === 0x89 &&
         byteAt(bytes, 1) === 0x50 &&
@@ -39,15 +38,15 @@ function isPng(bytes, mime) {
 }
 
 function parsePngSize(bytes) {
-    if (bytes.length < 24) return null;
+    if (!isPng(bytes) || bytes.length < 24) return null;
     const width = readU32BE(bytes, 16);
     const height = readU32BE(bytes, 20);
     return width > 0 && height > 0 ? { width, height } : null;
 }
 
 function isJpeg(bytes, mime) {
-    if (String(mime || "").toLowerCase() === "image/jpeg") return true;
-    return bytes.length >= 2 && byteAt(bytes, 0) === 0xff && byteAt(bytes, 1) === 0xd8;
+    if (bytes.length >= 2 && byteAt(bytes, 0) === 0xff && byteAt(bytes, 1) === 0xd8) return true;
+    return String(mime || "").toLowerCase() === "image/jpeg" && bytes.length >= 4;
 }
 
 function isStartOfFrame(marker) {

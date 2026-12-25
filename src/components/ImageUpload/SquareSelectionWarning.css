@@ -1,4 +1,5 @@
 .xlrh-square-warning-dialog {
+    width: min(96%, 380px);
     padding-top: 18px;
 }
 
@@ -23,15 +24,16 @@
 }
 
 .xlrh-square-warning-actions {
-    padding-top: 18px;
+    padding: 16px 14px 18px;
+    gap: 6px;
 }
 
 .xlrh-square-warning-btn {
     flex: 1 1 0;
     justify-content: center;
     min-width: 0;
-    padding-right: 12px;
-    padding-left: 12px;
+    padding: 10px 6px;
+    font-size: 12px;
     white-space: nowrap;
 }
 
@@ -42,13 +44,40 @@
 }
 
 .xlrh-square-warning-btn--continue {
-    background: linear-gradient(135deg, #5d73ff, #2df0cf);
-    color: #fff;
-    box-shadow: 0 6px 24px rgba(77, 88, 255, 0.44);
-}
-
-.xlrh-square-warning-btn--modify {
     border: 1px solid rgba(95, 146, 255, 0.46);
     background: rgba(77, 88, 255, 0.24);
     color: rgba(255, 255, 255, 0.92);
+}
+
+.xlrh-square-warning-btn--modify {
+    background: linear-gradient(135deg, #5d73ff, #2df0cf);
+    color: #fff !important;
+    -webkit-text-fill-color: #fff !important;
+    box-shadow: 0 6px 24px rgba(77, 88, 255, 0.44);
+}
+
+body.rh-theme-light .xlrh-square-warning-icon,
+.rh-shell-container.rh-theme-light .xlrh-square-warning-icon {
+    color: #0284c7;
+}
+
+body.rh-theme-light .xlrh-square-warning-note,
+.rh-shell-container.rh-theme-light .xlrh-square-warning-note {
+    border-color: rgba(15, 23, 42, 0.14);
+    background: #f4f6fa;
+    color: rgba(24, 28, 36, 0.82);
+}
+
+body.rh-theme-light .xlrh-square-warning-btn--skip,
+.rh-shell-container.rh-theme-light .xlrh-square-warning-btn--skip {
+    border-color: rgba(15, 23, 42, 0.14);
+    background: #f4f6fa;
+    color: #181c24;
+}
+
+body.rh-theme-light .xlrh-square-warning-btn--continue,
+.rh-shell-container.rh-theme-light .xlrh-square-warning-btn--continue {
+    border-color: rgba(77, 88, 255, 0.35);
+    background: rgba(77, 88, 255, 0.14);
+    color: #1d4ed8;
 }

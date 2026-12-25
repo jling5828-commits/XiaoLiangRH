@@ -13,11 +13,12 @@ function finiteNumber(value, fallback = 0) {
     return Number.isFinite(n) ? n : fallback;
 }
 
-function copyUploadSlot(slotRaw) {
+export function copyUploadSlot(slotRaw) {
     const slot = objectOrNull(slotRaw) || {};
     return {
         fileName: slot.fileName,
         mimeType: slot.mimeType,
+        previewBase64: slot.previewBase64,
         uploadWidth: slot.uploadWidth,
         uploadHeight: slot.uploadHeight,
         uploadFormat: slot.uploadFormat,
@@ -26,18 +27,24 @@ function copyUploadSlot(slotRaw) {
     };
 }
 
+export function compactPendingUploadsForTaskPreview(pendingUploads) {
+    const out = {};
+    const uploads = objectOrNull(pendingUploads) || {};
+    for (const [key, slot] of Object.entries(uploads)) {
+        out[key] = copyUploadSlot(slot);
+    }
+    return out;
+}
+
 export function compactRunSnapshot(snapshot) {
     const snap = objectOrNull(snapshot);
     if (!snap) return null;
-    const pendingUploads = {};
-    const uploads = objectOrNull(snap.pendingUploads) || {};
-    for (const [key, slot] of Object.entries(uploads)) {
-        pendingUploads[key] = copyUploadSlot(slot);
-    }
+    const pendingUploads = compactPendingUploadsForTaskPreview(snap.pendingUploads);
     return {
         kind: snap.kind,
         appMetaName: snap.appMetaName,
         webappIdTrim: snap.webappIdTrim,
+        resourceType: snap.resourceType,
         apiKeyModeLabel: snap.apiKeyModeLabel,
         uploadEstimate: snap.uploadEstimate,
         pendingUploads,
@@ -163,6 +170,10 @@ export function pruneCompletedRhRuns(runs, retainMs = XLRH_RUN_DONE_RETAIN_MS, n
             next.push(run);
             continue;
         }
+        if (run.placeStatus === "pending") {
+            next.push(run);
+            continue;
+        }
         const completedAt = Number(run.completedAt);
         if (Number.isFinite(completedAt) && completedAt <= cutoff) {
             changed = true;
@@ -210,7 +221,7 @@ export function makeRhRunPlan(meta, options = {}) {
             size: runMeta.size ?? "—",
             uploadEstimate: runMeta.uploadEstimate ?? snapshot?.uploadEstimate ?? "",
             apiKeyModeLabel: runMeta.apiKeyModeLabel ?? snapshot?.apiKeyModeLabel ?? "",
-            snapshot,
+            snapshot: compactRunSnapshot(snapshot),
         },
     };
 }

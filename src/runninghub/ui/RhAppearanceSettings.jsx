@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "../../components/settings/BackgroundSettings.css";
 import "../../components/Settings.css";
 import { useStatus } from "../../utils/StatusContext.jsx";
@@ -61,31 +61,34 @@ function persistAppearanceDraft(draft) {
 
 function useAppearanceDraft() {
     const [draft, setDraft] = useState(() => ({ useCustom: false, colors: {} }));
+    const draftRef = useRef(draft);
+    draftRef.current = draft;
 
     useEffect(() => {
         const loaded = initialAppearanceDraft();
         const next = { useCustom: loaded.useCustom, colors: loaded.colors };
+        draftRef.current = next;
         setDraft(next);
         if (loaded.normalizedChanged) persistAppearanceDraft(next);
     }, []);
 
     const toggleCustom = useCallback((checked) => {
-        setDraft((current) => {
-            const nextColors = checked && Object.keys(current.colors).length === 0
-                ? getAppearanceSeedForProduct(RH_PRODUCT_ID)
-                : current.colors;
-            const next = { useCustom: checked, colors: nextColors };
-            persistAppearanceDraft(next);
-            return next;
-        });
+        const current = draftRef.current;
+        const nextColors = checked && Object.keys(current.colors).length === 0
+            ? getAppearanceSeedForProduct(RH_PRODUCT_ID)
+            : current.colors;
+        const next = { useCustom: checked, colors: nextColors };
+        draftRef.current = next;
+        setDraft(next);
+        persistAppearanceDraft(next);
     }, []);
 
     const updateColor = useCallback((key, hex) => {
-        setDraft((current) => {
-            const next = { useCustom: true, colors: { ...current.colors, [key]: hex } };
-            persistAppearanceDraft(next);
-            return next;
-        });
+        const current = draftRef.current;
+        const next = { useCustom: true, colors: { ...current.colors, [key]: hex } };
+        draftRef.current = next;
+        setDraft(next);
+        persistAppearanceDraft(next);
     }, []);
 
     return { draft, toggleCustom, updateColor };
@@ -125,10 +128,9 @@ function PaletteGrid({ colors, onPick }) {
 
 function FontSizeControl({ value, onChange }) {
     return (
-        <div className="input-row" title="输入框字号会应用到当前插件界面">
-            <label>输入框字号大小 {value}px</label>
-            <div className="slider-row">
-                <span className="slider-label-left">{FONT_LIMIT.min}</span>
+        <div className="rh-personalization-slider-item" title="输入框字号会应用到当前插件界面">
+            <label>输入框字号</label>
+            <div className="rh-personalization-slider-wrapper">
                 <input
                     type="range"
                     min={FONT_LIMIT.min}
@@ -138,8 +140,8 @@ function FontSizeControl({ value, onChange }) {
                     onChange={(event) => onChange(clampFontSize(event.target.value))}
                     className="xlrh-slider"
                 />
-                <span className="slider-label-right">{FONT_LIMIT.max}</span>
             </div>
+            <span className="rh-personalization-slider-val">{value}px</span>
         </div>
     );
 }

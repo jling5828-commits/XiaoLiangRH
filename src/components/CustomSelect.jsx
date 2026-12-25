@@ -5,6 +5,7 @@ import "./CustomSelect.css";
 const DROPDOWN_PORTAL_Z_INDEX = 100020;
 const DROPDOWN_MARGIN = 8;
 const DROPDOWN_MAX_HEIGHT = 240;
+const DROPDOWN_MIN_PREFERRED_SPACE = 120;
 const DEFAULT_CLASS_PREFIX = "xlrh-param-select";
 const CLOSE_CUSTOM_SELECTS_EVENT = "xlrh-close-custom-selects";
 const OUTSIDE_CLOSE_EVENTS = ["pointerdown", "mousedown", "click"];
@@ -23,46 +24,98 @@ function optionTitle(option, label, getItemTitle) {
     return typeof label === "string" ? label : undefined;
 }
 
+function readAnchorThemeClass(anchor) {
+    const shell = anchor?.closest?.(".rh-shell-container");
+    if (!shell?.classList) return "";
+    if (shell.classList.contains("rh-theme-light")) return "rh-theme-light";
+    if (shell.classList.contains("rh-theme-dark")) return "rh-theme-dark";
+    return "";
+}
+
+function readAnchorLightSurface(anchor, themeClass) {
+    if (themeClass !== "rh-theme-light" || !anchor || typeof window === "undefined") return null;
+    try {
+        const computed = window.getComputedStyle(anchor);
+        return {
+            background: computed?.backgroundColor || "#f4f6fa",
+            borderColor: computed?.borderColor || "rgba(15, 23, 42, 0.12)",
+            color: computed?.color || "#181c24",
+        };
+    } catch (_) {
+        return {
+            background: "#f4f6fa",
+            borderColor: "rgba(15, 23, 42, 0.12)",
+            color: "#181c24",
+        };
+    }
+}
+
 function buildPortalGeometry(anchor, placement) {
     if (!anchor || typeof window === "undefined") return null;
     const rect = anchor.getBoundingClientRect();
+    const inCompactBento = Boolean(anchor.closest?.(".arch3-bento-spec, .banana-bento-model-tile"));
+    const panelRect = inCompactBento
+        ? anchor.closest?.(".arch3-workbench, .banana-home, .rh-work")?.getBoundingClientRect?.()
+        : null;
+    const availableWidth = Math.max(120, window.innerWidth - DROPDOWN_MARGIN * 2);
+    const menuWidth = inCompactBento
+        ? Math.min(availableWidth, Math.max(rect.width, panelRect ? panelRect.width - DROPDOWN_MARGIN * 2 : availableWidth))
+        : rect.width;
+    const rawMenuLeft = inCompactBento ? (panelRect ? panelRect.left + DROPDOWN_MARGIN : DROPDOWN_MARGIN) : rect.left;
+    const menuLeft = Math.max(DROPDOWN_MARGIN, Math.min(rawMenuLeft, window.innerWidth - DROPDOWN_MARGIN - menuWidth));
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - DROPDOWN_MARGIN);
+    const spaceAbove = Math.max(0, rect.top - DROPDOWN_MARGIN);
+    let effectivePlacement = placement === "down" ? "down" : "up";
+    if (effectivePlacement === "down" && spaceBelow < DROPDOWN_MIN_PREFERRED_SPACE && spaceAbove > spaceBelow) {
+        effectivePlacement = "up";
+    } else if (effectivePlacement === "up" && spaceAbove < DROPDOWN_MIN_PREFERRED_SPACE && spaceBelow > spaceAbove) {
+        effectivePlacement = "down";
+    }
+    const themeClass = readAnchorThemeClass(anchor);
+    const lightSurface = readAnchorLightSurface(anchor, themeClass);
     const base = {
         left: rect.left,
         width: rect.width,
+        menuLeft,
+        menuWidth,
         anchorTop: rect.top,
         anchorHeight: rect.height,
+        placement: effectivePlacement,
+        themeClass,
+        lightSurface,
         maxHeight: DROPDOWN_MAX_HEIGHT,
     };
-    if (placement === "down") {
+    if (effectivePlacement === "down") {
         return {
             ...base,
             top: rect.bottom + 2,
-            maxHeight: Math.min(DROPDOWN_MAX_HEIGHT, Math.max(DROPDOWN_MARGIN, window.innerHeight - rect.bottom - DROPDOWN_MARGIN)),
+            maxHeight: Math.min(DROPDOWN_MAX_HEIGHT, Math.max(DROPDOWN_MARGIN, spaceBelow)),
         };
     }
     return {
         ...base,
         bottom: window.innerHeight - rect.top + 2,
-        maxHeight: Math.min(DROPDOWN_MAX_HEIGHT, Math.max(DROPDOWN_MARGIN, rect.top - DROPDOWN_MARGIN)),
+        maxHeight: Math.min(DROPDOWN_MAX_HEIGHT, Math.max(DROPDOWN_MARGIN, spaceAbove)),
     };
 }
 
 function portalStyleFromGeometry(geometry, placement) {
     if (!geometry) return undefined;
+    const effectivePlacement = geometry.placement || placement;
     const style = {
         position: "fixed",
-        left: geometry.left,
-        width: geometry.width,
+        left: geometry.menuLeft ?? geometry.left,
+        width: geometry.menuWidth ?? geometry.width,
         maxHeight: geometry.maxHeight,
         zIndex: DROPDOWN_PORTAL_Z_INDEX,
     };
-    if (placement === "down") return { ...style, top: geometry.top, bottom: "auto" };
+    if (effectivePlacement === "down") return { ...style, top: geometry.top, bottom: "auto" };
     return { ...style, bottom: geometry.bottom, top: "auto" };
 }
 
 function portalControlStyleFromGeometry(geometry) {
     if (!geometry) return undefined;
-    return {
+    const style = {
         position: "fixed",
         left: geometry.left,
         top: geometry.anchorTop,
@@ -70,6 +123,15 @@ function portalControlStyleFromGeometry(geometry) {
         height: geometry.anchorHeight,
         zIndex: 100030,
     };
+    if (typeof geometry.anchorHeight === "number" && geometry.anchorHeight > 0 && geometry.anchorHeight < 36) {
+        style.minHeight = geometry.anchorHeight;
+    }
+    if (geometry.lightSurface) {
+        style.background = geometry.lightSurface.background;
+        style.borderColor = geometry.lightSurface.borderColor;
+        style.color = geometry.lightSurface.color;
+    }
+    return style;
 }
 
 function skin(prefix) {
@@ -134,6 +196,7 @@ export function CustomSelect({
     compareValue,
     suffix,
     controlTitle,
+    controlClassName = "",
     dropdownPlacement = "up",
     useDropdownPortal = true,
     portalDropdownClassName = "",
@@ -149,7 +212,10 @@ export function CustomSelect({
     const isOpen = phase === "open";
     const isClosing = phase === "closing";
     const isVisible = phase !== "closed";
-    const isDropDown = dropdownPlacement === "down";
+    const effectivePlacement = useDropdownPortal ? (portalGeometry?.placement || dropdownPlacement) : dropdownPlacement;
+    const isDropDown = effectivePlacement === "down";
+    const portalThemeClass = portalGeometry?.themeClass || "";
+    const isLightPortal = portalThemeClass === "rh-theme-light";
 
     const finishClose = useCallback(() => {
         if (typeof window !== "undefined") window.clearTimeout(closeTimerRef.current);
@@ -247,7 +313,7 @@ export function CustomSelect({
     const itemContentFactory = getItemContent || ((option) => optionLabel(option, getItemLabel));
     const activeValue = compareValue ?? displayValue ?? value;
     const optionItems = Array.isArray(options) ? options : [];
-    const dropdownStyle = useDropdownPortal ? portalStyleFromGeometry(portalGeometry, dropdownPlacement) : undefined;
+    const dropdownStyle = useDropdownPortal ? portalStyleFromGeometry(portalGeometry, effectivePlacement) : undefined;
     const portalControlStyle = useDropdownPortal ? portalControlStyleFromGeometry(portalGeometry) : undefined;
 
     const dropdownList = (
@@ -305,11 +371,15 @@ export function CustomSelect({
         </div>
     );
 
+    const hasLabel = label !== null && label !== undefined && String(label).trim().length > 0;
+
     return (
         <div
             ref={rootRef}
             className={composeClass(
                 classes.root,
+                controlClassName,
+                !hasLabel && "xlrh-param-select-box--no-label",
                 isOpen && classes.rootOpen,
                 isClosing && classes.rootClosing,
                 disabled && classes.rootDisabled,
@@ -318,45 +388,47 @@ export function CustomSelect({
             )}
             title={controlTitle || undefined}
         >
-            <div className={classes.label}>{label}</div>
-            <div className={classes.divider} />
+            {hasLabel ? <div className={classes.label}>{label}</div> : null}
+            {hasLabel ? <div className={classes.divider} /> : null}
             <div className={classes.content} onClick={toggleMenu} onMouseEnter={refreshPortalGeometry}>
                 <div className={classes.value}>{displayValue || value}</div>
-                {suffix ? (
-                    <div className={classes.suffix} onClick={(event) => event.stopPropagation()}>
-                        {suffix}
-                    </div>
-                ) : null}
+                {suffix ? <div className={classes.suffix}>{suffix}</div> : null}
                 <div className={composeClass(classes.caret, isVisible && classes.caretOpen)} />
             </div>
             {useDropdownPortal ? null : dropdownList}
             {useDropdownPortal && isVisible && portalGeometry && typeof document !== "undefined" && document.body
                 ? createPortal(
                     <div
-                        className={composeClass(
-                            classes.root,
-                            isOpen && classes.rootOpen,
-                            isClosing && classes.rootClosing,
-                            isDropDown && classes.rootDown,
-                            classes.rootPortal,
-                            "xlrh-param-select-box--portal-control"
-                        )}
-                        style={portalControlStyle}
-                        aria-hidden="true"
+                        className={composeClass("xlrh-param-select-portal-wrapper", portalThemeClass)}
+                        style={{ display: "contents" }}
                     >
-                        <div className={classes.label}>{label}</div>
-                        <div className={classes.divider} />
-                        <div className={classes.content}>
-                            <div className={classes.value}>{displayValue || value}</div>
-                            {suffix ? <div className={classes.suffix}>{suffix}</div> : null}
-                            <div className={composeClass(classes.caret, isVisible && classes.caretOpen)} />
+                        <div
+                            className={composeClass(
+                                classes.root,
+                                controlClassName,
+                                !hasLabel && "xlrh-param-select-box--no-label",
+                                portalThemeClass,
+                                isOpen && classes.rootOpen,
+                                isClosing && classes.rootClosing,
+                                isDropDown && classes.rootDown,
+                                classes.rootPortal,
+                                "xlrh-param-select-box--portal-control"
+                            )}
+                            style={portalControlStyle}
+                            aria-hidden="true"
+                        >
+                            {hasLabel ? <div className={classes.label} style={isLightPortal ? { color: "#475569" } : undefined}>{label}</div> : null}
+                            {hasLabel ? <div className={classes.divider} style={isLightPortal ? { background: "rgba(15, 23, 42, 0.12)" } : undefined} /> : null}
+                            <div className={classes.content}>
+                                <div className={classes.value} style={isLightPortal ? { color: "#181c24" } : undefined}>{displayValue || value}</div>
+                                {suffix ? <div className={classes.suffix} style={isLightPortal ? { color: "#475569" } : undefined}>{suffix}</div> : null}
+                                <div className={composeClass(classes.caret, isVisible && classes.caretOpen)} />
+                            </div>
                         </div>
+                        {dropdownList}
                     </div>,
                     document.body
                 )
-                : null}
-            {useDropdownPortal && isVisible && portalGeometry && typeof document !== "undefined" && document.body
-                ? createPortal(dropdownList, document.body)
                 : null}
         </div>
     );
