@@ -1,10 +1,53 @@
-# 小梁RH
+# 小梁RH · XiaoLiangRH
 
-## 本地验证、打包和部署
+**Adobe Photoshop（25.0+）一体化 AI 修图与生图插件**  
+集成 **RunningHub、Banana、ComfyUI、ForgeUI** 四大工作台，打通「画布/选区截取 → 云端或本地 AI 生成 → 自动贴回图层」全流程。
 
-构建、打包和同步安装是三个独立动作。旧的开发流程中“构建后同步”仅适用于用户明确要求部署的场合。普通修复、构建或覆盖发布包都不代表允许改动 Photoshop 安装目录。
+---
 
-- 离线回归：`node --test "scripts/*.test.cjs"`，源码检查：`node scripts/pluginSelfCheck.cjs`。
-- 构建并检查 dist：`npm run build:dev`（含 source map）或 `npm run build:prod`（不含 source map）。两者都不部署。
-- 只有明确要求打包时才执行 `npm run release`。新版本按项目规则先更新版本号，脚本会检查 package.json 与 dist/manifest.json 一致。同版本默认拒绝覆盖；仅在明确授权覆盖当前版本时使用 `npm run release -- --replace`。先在隔离目录中准备并核验 EXE、ZIP、CCX，再替换同版本目录，旧版保留在项目的 `.xlrh-release-backups` 下。普通版 `release:plain` 也遵循相同的防覆盖规则。
-- 仅在用户明确要求安装或同步时，先核实测试安装路径和生产构建，再单独运行 `npm run sync:ps`。原有目录应先备份再处理，其他版本或目录不随构建自动清理。
+## 核心特性
+
+### RunningHub 工作台
+- **应用与工作流直连**：一键导入 RunningHub AI 应用或工作流，自动解析文本、下拉、数值、图片、音频与视频参数。
+- **双节点与账户实时可见**：支持中国区 / 国际区切换，顶栏实时展示余额、积分与 RH 币；支持消费级（会员）与企业级（共享）双 Key 独立管理。
+- **高效批处理**：支持多任务并发（最高 8 并发）、参数预设保存/切换，以及小黄鸭本地无损解码。
+
+### Banana 生图工作台
+- **多供应商聚合**：内置支持 AJI、GRS、火山引擎方舟（Ark）、腾讯云 TokenHub、Google Gemini（含 Batch 异步模式）、NVIDIA、Pulseaify，以及自定义 OpenAI / Gemini 兼容第三方接口。
+- **模型与价格一览**：自动拉取可用生图模型与参考价格，支持常用模型星标置顶、单图/多参考图输入、多并发出图与提前截断回图。
+- **AI 提示词助手**：内置大语言模型提示词润色（支持自定义提示词规范与识图优化）、预设管理与历史提示词回填/一键清空。
+
+### ComfyUI 工作台
+- **本地 / 云端无缝接入**：自动发现并加载 ComfyUI 工作流，完整兼容常规 API JSON、画布 JSON、V3 组合下拉参数、子图、`PrimitiveNode` 及 `rgthree` 分组开关。
+- **批量出图**：支持单批张数（×1～×8）与快捷连跑（×3 / ×6 / ×9），内置超时重试与中断控制。
+
+### ForgeUI 工作台
+- **开箱即用预设**：内置 15 套常用修图与人像预设，支持自定义预设保存与一键恢复默认。
+- **完整参数控制**：支持底模切换、采样器/调度器、步数/重绘/尺寸/CFG 紧凑滑块、LoRA、ControlNet、提示词在线翻译，以及统一的单批张数与连跑控制。
+
+### Photoshop 深度集成
+- **灵活捕图**：支持整画布、当前选区、当前图层一键截取，支持 8/16/32 位色深与非 72 DPI 文档精准对齐。
+- **智能贴回**：自动贴回原文档与原选区位置，可选自动成组、自动创建蒙版、边缘自然羽化与贴回后保留选区。
+- **统一队列与外观定制**：四大工作台共享实时胶片流与任务队列，支持点击预览大图、一键重试贴回与自定义完成语音；内置暗色 / 亮色主题、自定义背景图、毛玻璃透明度与模糊度调节。
+
+---
+
+## 系统要求
+
+- **操作系统**：Windows 10 / 11
+- **宿主软件**：Adobe Photoshop 25.0 及以上版本（推荐 Photoshop 2025 / 2026）
+
+---
+
+## 安装指南
+
+发行包提供三种安装方式，任选其一即可：
+
+1. **EXE 安装程序（推荐）**  
+   关闭 Photoshop 后运行 `XiaoLiangRH-2.4.9-Installer.exe`，确认目标路径为 Photoshop 安装目录下的 `Plug-ins\XiaoLiangRH-2.4.9`，安装完成后重启 Photoshop。
+2. **ZIP 压缩包安装**  
+   关闭 Photoshop，解压 `XiaoLiangRH-2.4.9.zip`，将完整的 `XiaoLiangRH-2.4.9` 文件夹复制到 Photoshop 的 `Plug-ins\` 目录（如存在旧版本请先移出备份）。
+3. **CCX 插件包安装**  
+   安装 Adobe Creative Cloud 与 UXP Developer Tools 后，直接双击 `XiaoLiangRH-2.4.9.ccx` 即可自动安装。
+
+安装完成后，在 Photoshop 顶部菜单栏选择 **「增效工具 → 小梁RH」** 即可打开面板。
