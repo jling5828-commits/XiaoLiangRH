@@ -1,7 +1,7 @@
 {
   "name": "xiaoliang-rh",
   "private": true,
-  "version": "2.4.8",
+  "version": "2.4.9",
   "displayName": "小梁RH",
   "description": "小梁RH Photoshop UXP panel for RunningHub repair, local cache, decoding, and return-image workflows.",
   "author": "小梁",

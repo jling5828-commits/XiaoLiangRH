@@ -70,8 +70,8 @@ const persisted = fs.readFileSync(path.join(root, "src/hooks/usePersistedState.j
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "plugin/manifest.json"), "utf8"));
 
-assert.strictEqual(pkg.version, "2.4.8");
-assert.strictEqual(manifest.version, "2.4.8");
+assert.strictEqual(pkg.version, "2.4.9");
+assert.strictEqual(manifest.version, "2.4.9");
 assert.match(persisted, /"banana_recipes_v1"/);
 assert.match(shell, /banana-bento-grid/);
 assert.match(shell, /banana-bento-action-row/);
@@ -100,4 +100,4 @@ assert.match(shell, /extraTabs=\{\[/, "Banana settings must register dedicated a
 assert.match(forgeShell, /extraTabs=\{\[/, "Forge settings must register dedicated preset tab");
 assert.match(sharedSettings, /arch3-settings-toggle-grid/, "Shared interaction settings must use 2-column Bento toggle grid");
 
-console.log("PASS Architecture 3 Bento + filmstrip layout, full-width RH dropdown, aligned topbars, and v2.4.8 metadata");
+console.log("PASS Architecture 3 Bento + filmstrip layout, full-width RH dropdown, aligned topbars, and v2.4.9 metadata");

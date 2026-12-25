@@ -7,7 +7,7 @@ These rules are mandatory for this repository.
 - Do not package unless the user explicitly says `打包`.
 - After code changes, build `dist`, verify it, and sync its contents to the local Photoshop test installation.
 - The test installation directory must be named `XiaoLiangRH-<current package version>`.
-- The workspace root is `E:\插件开发` (moved from the old Desktop path); the Photoshop Plug-ins root stays `D:\PS27.0\Adobe Photoshop 2026\Plug-ins`, so version `2.4.8` maps to `D:\PS27.0\Adobe Photoshop 2026\Plug-ins\XiaoLiangRH-2.4.8`.
+- The workspace root is `E:\插件开发` (moved from the old Desktop path); the Photoshop Plug-ins root stays `D:\PS27.0\Adobe Photoshop 2026\Plug-ins`, so version `2.4.9` maps to `D:\PS27.0\Adobe Photoshop 2026\Plug-ins\XiaoLiangRH-2.4.9`.
 - Keep exactly one `XiaoLiangRH-*` folder inside Plug-ins: retire older version folders to `D:\PS27.0\Adobe Photoshop 2026\.XiaoLiangRH-sync-backups` instead of leaving them to load as duplicates.
 - A normal build must not modify any folder under `E:\插件开发\小梁RH公版`.
 
